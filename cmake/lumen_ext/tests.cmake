@@ -13,9 +13,33 @@ target_link_libraries(video_stepped_idle_unit_tests PRIVATE gtest_main sunshine_
 set_target_properties(video_stepped_idle_unit_tests PROPERTIES CXX_STANDARD 23)
 add_test(NAME video_stepped_idle_unit_tests COMMAND video_stepped_idle_unit_tests)
 
+add_executable(webrtc_protocol_unit_tests
+        ${CMAKE_SOURCE_DIR}/src/webrtc/webrtc_protocol.cpp
+        ${CMAKE_SOURCE_DIR}/src/webrtc/webrtc_rtp.cpp
+        ${CMAKE_SOURCE_DIR}/tests/unit/test_webrtc_protocol.cpp)
+target_include_directories(webrtc_protocol_unit_tests PRIVATE
+        "${CMAKE_SOURCE_DIR}")
+target_link_libraries(webrtc_protocol_unit_tests
+        PRIVATE ${SUNSHINE_EXTERNAL_LIBRARIES}
+        gtest_main
+        ${PLATFORM_LIBRARIES}
+        sunshine_project_options sunshine_coverage sunshine_crypto)
+target_compile_definitions(webrtc_protocol_unit_tests PRIVATE ${SUNSHINE_DEFINITIONS} ${TEST_DEFINITIONS})
+target_compile_options(webrtc_protocol_unit_tests PRIVATE $<$<COMPILE_LANGUAGE:CXX>:${SUNSHINE_COMPILE_OPTIONS}>)
+set_target_properties(webrtc_protocol_unit_tests PROPERTIES CXX_STANDARD 23)
+if (WIN32)
+    set_target_properties(webrtc_protocol_unit_tests PROPERTIES LINK_SEARCH_START_STATIC 1)
+endif ()
+foreach(dep ${SUNSHINE_TARGET_DEPENDENCIES})
+    add_dependencies(webrtc_protocol_unit_tests ${dep})
+endforeach()
+add_test(NAME webrtc_protocol_unit_tests COMMAND webrtc_protocol_unit_tests)
+
 add_executable(webrtc_transport_unit_tests
         ${CMAKE_SOURCE_DIR}/src/webrtc/clipboard_wire.cpp
         ${CMAKE_SOURCE_DIR}/src/webrtc/webrtc_abr.cpp
+        ${CMAKE_SOURCE_DIR}/src/webrtc/webrtc_protocol.cpp
+        ${CMAKE_SOURCE_DIR}/src/webrtc/webrtc_rtp.cpp
         ${CMAKE_SOURCE_DIR}/src/webrtc/webrtc_transport.cpp
         ${CMAKE_SOURCE_DIR}/src/clipboard_bridge.cpp
         ${CMAKE_SOURCE_DIR}/src/clipboard_blob_store.cpp
