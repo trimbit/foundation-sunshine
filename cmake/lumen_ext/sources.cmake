@@ -10,7 +10,6 @@ set(_LUMEN_EXT_HOST_SOURCES
     src/lumen_ext/stream_bridge_helpers.inl
     src/lumen_ext/stream_bridge.inl
     src/webrtc/clipboard_wire.cpp src/webrtc/clipboard_wire.h
-    src/webrtc/webrtc_abr.cpp src/webrtc/webrtc_abr.h
     src/webrtc/webrtc_host.cpp src/webrtc/webrtc_host.h
     src/webrtc/webrtc_protocol.cpp src/webrtc/webrtc_protocol.h
     src/webrtc/webrtc_rtp.cpp src/webrtc/webrtc_rtp.h

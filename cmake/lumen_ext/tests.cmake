@@ -37,7 +37,6 @@ add_test(NAME webrtc_protocol_unit_tests COMMAND webrtc_protocol_unit_tests)
 
 add_executable(webrtc_transport_unit_tests
         ${CMAKE_SOURCE_DIR}/src/webrtc/clipboard_wire.cpp
-        ${CMAKE_SOURCE_DIR}/src/webrtc/webrtc_abr.cpp
         ${CMAKE_SOURCE_DIR}/src/webrtc/webrtc_protocol.cpp
         ${CMAKE_SOURCE_DIR}/src/webrtc/webrtc_rtp.cpp
         ${CMAKE_SOURCE_DIR}/src/webrtc/webrtc_transport.cpp
