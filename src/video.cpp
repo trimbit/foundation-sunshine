@@ -54,6 +54,7 @@ extern "C" {
 #include "video_dolby_vision.h"
 #include "video_hdr_metadata.h"
 #include "video_idle_policy.h"
+#include "video_stepped_idle.h"
 #include "video_probe.h"
 
 #ifdef _WIN32
@@ -3749,6 +3750,13 @@ namespace video {
       BOOST_LOG(info) << "Minimum frame time set to "sv << base_minimum_frame_time.count() << "ms, based on client-requested target framerate "sv << config.framerate << "."sv;
     }
 
+    const int frame_rate_x100 = (config.frameRateNum > 0 && config.frameRateDen > 0) ?
+                                  static_cast<int>(std::lround(100.0 * config.frameRateNum / config.frameRateDen)) :
+                                  config.framerate * 100;
+    duplicate_frame_pacer_t stepped_idle_pacer {
+      compute_min_fps_pacing(config::video.minimum_fps_target, config.framerate, frame_rate_x100)
+    };
+
     const auto input_activity_boost_policy = make_input_activity_boost_policy({
       config::video.variable_refresh_rate,
       config::video.input_activity_boost,
@@ -3786,14 +3794,25 @@ namespace video {
 
     using image_pop_result_t = decltype(images->pop(0ms));
     const auto input_activity_poll_interval = std::chrono::duration<double, std::milli> { 5ms };
+    const auto control_event_poll_interval = std::chrono::duration<double, std::milli> { 50ms };
     const auto amf_output_poll_interval = std::chrono::duration<double, std::milli> { 1ms };
     bool amf_output_failed = false;
     auto has_amf_output = [&]() {
       auto amf_session = dynamic_cast<amf_encode_session_t *>(session.get());
       return amf_session && amf_session->has_pending_output();
     };
+    auto has_pending_control_event = [&]() {
+      return shutdown_event->peek() ||
+             reinit_event.peek() ||
+             idr_events->peek() ||
+             dynamic_param_events_ptr->peek();
+    };
     auto pop_image_interruptible = [&](const std::chrono::duration<double, std::milli> &wait_time, bool allow_input_preemption) -> image_pop_result_t {
-      if (!has_amf_output() && (!allow_input_preemption || wait_time <= input_activity_poll_interval)) {
+      if (has_pending_control_event()) {
+        return images->pop(0ms);
+      }
+      const auto max_slice = allow_input_preemption ? input_activity_poll_interval : control_event_poll_interval;
+      if (!has_amf_output() && wait_time <= max_slice) {
         return images->pop(wait_time);
       }
 
@@ -3801,19 +3820,16 @@ namespace video {
       // repeat-frame cadence on every pass. The session may be replaced by a
       // bitrate update, so always consult the current encoder.
       const auto deadline = std::chrono::steady_clock::now() + wait_time;
-      while (images->running() && !shutdown_event->peek() && !reinit_event.peek()) {
+      while (images->running() && !has_pending_control_event()) {
         if (collect_amf_outputs(*session, packets, channel_data)) {
           amf_output_failed = true;
           return {};
         }
         const auto remaining_wait = std::chrono::duration<double, std::milli> { deadline - std::chrono::steady_clock::now() };
         if (remaining_wait <= 0ms) return images->pop(0ms);
-        auto slice_wait = remaining_wait;
+        auto slice_wait = std::min(remaining_wait, max_slice);
         if (has_amf_output()) {
           slice_wait = std::min(slice_wait, amf_output_poll_interval);
-        }
-        else if (allow_input_preemption) {
-          slice_wait = std::min(slice_wait, input_activity_poll_interval);
         }
         if (auto img = images->pop(slice_wait)) {
           return img;
@@ -3922,12 +3938,19 @@ namespace video {
       }
 
       consume_input_activity();
-      auto input_boost_active = input_activity_boost_policy.useful && std::chrono::steady_clock::now() < input_boost_until;
-      auto effective_frame_time = effective_minimum_frame_time(
-        base_minimum_frame_time,
-        input_activity_boost_policy,
+      const auto loop_now = std::chrono::steady_clock::now();
+      auto input_boost_active = input_activity_boost_policy.useful && loop_now < input_boost_until;
+      auto effective_frame_time = effective_stepped_idle_wait_time(
+        stepped_idle_pacer,
+        loop_now,
+        effective_minimum_frame_time(
+          base_minimum_frame_time,
+          input_activity_boost_policy,
+          input_boost_active,
+          config::video.minimum_fps_target),
         input_boost_active,
-        config::video.minimum_fps_target);
+        config::video.minimum_fps_target,
+        config::video.variable_refresh_rate);
 
       std::optional<std::chrono::steady_clock::time_point> frame_timestamp;
       std::optional<platf::frame_pipeline_trace_t> pipeline_trace;
@@ -3974,6 +3997,10 @@ namespace video {
         break;
       }
       if (shutdown_event->peek() || (reinit_event.peek() && frame_nr > 1)) break;
+      if (!has_new_frame && !requested_idr_frame &&
+          (idr_events->peek() || dynamic_param_events_ptr->peek())) {
+        continue;
+      }
 
       consume_input_activity();
       input_boost_active = input_activity_boost_policy.useful && std::chrono::steady_clock::now() < input_boost_until;
@@ -4011,6 +4038,7 @@ namespace video {
 
       session->request_normal_frame();
       last_encode_time = std::chrono::steady_clock::now();
+      stepped_idle_pacer.on_frame_encoded(last_encode_time, has_new_frame && !replayed_frame);
       perf::record_encode_submission(config.perf_session_id, !has_new_frame || replayed_frame);
     }
   }

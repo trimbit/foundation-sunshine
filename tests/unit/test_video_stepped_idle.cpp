@@ -1,0 +1,182 @@
+/**
+ * @file tests/unit/test_video_stepped_idle.cpp
+ * @brief Unit tests for staged deep-idle video frame pacing (0.25 FPS).
+ */
+#include <chrono>
+#include <gtest/gtest.h>
+
+#include "src/video_stepped_idle.h"
+
+TEST(MinFpsPacingTest, DefaultZeroUsesStagedRampDownToDeepIdle) {
+  const auto pacing = video::compute_min_fps_pacing(0.0, 60);
+  EXPECT_DOUBLE_EQ(pacing.target_fps, 60.0);
+  EXPECT_NEAR(pacing.active_min_fps, 40.0, 1e-6);
+  EXPECT_NEAR(pacing.active_timeout.count(), 25.0, 1e-6);
+  EXPECT_NEAR(pacing.half_min_fps, 5.0, 1e-6);
+  EXPECT_NEAR(pacing.half_timeout.count(), 200.0, 1e-6);
+  EXPECT_NEAR(pacing.deep_idle_min_fps, 0.25, 1e-6);
+  EXPECT_NEAR(pacing.deep_idle_timeout.count(), 4000.0, 1e-6);
+}
+
+TEST(MinFpsPacingTest, RespectsExplicitDeepIdleMinimumFps) {
+  const auto pacing = video::compute_min_fps_pacing(10.0, 60);
+  EXPECT_NEAR(pacing.active_min_fps, 40.0, 1e-6);
+  EXPECT_NEAR(pacing.half_min_fps, 10.0, 1e-6);
+  EXPECT_NEAR(pacing.deep_idle_min_fps, 10.0, 1e-6);
+  EXPECT_NEAR(pacing.deep_idle_timeout.count(), 100.0, 1e-6);
+}
+
+TEST(MinFpsPacingTest, ClampsEqualOrHigherMinimumFpsWithJitterMargin) {
+  const auto equal_pacing = video::compute_min_fps_pacing(60.0, 60);
+  EXPECT_NEAR(equal_pacing.active_timeout.count(), 25.0, 1e-6);
+  EXPECT_NEAR(equal_pacing.half_timeout.count(), 25.0, 1e-6);
+  EXPECT_NEAR(equal_pacing.deep_idle_timeout.count(), 25.0, 1e-6);
+
+  const auto higher_pacing = video::compute_min_fps_pacing(120.0, 60);
+  EXPECT_NEAR(higher_pacing.deep_idle_timeout.count(), 25.0, 1e-6);
+  EXPECT_NEAR(higher_pacing.deep_idle_min_fps, 40.0, 1e-6);
+}
+
+TEST(MinFpsPacingTest, SupportsFractionalFramerateX100AndZeroFallback) {
+  const auto ntsc = video::compute_min_fps_pacing(0.0, 60, 5994);
+  EXPECT_NEAR(ntsc.target_fps, 59.94, 1e-6);
+  EXPECT_NEAR(ntsc.half_min_fps, 5.0, 1e-6);
+  EXPECT_NEAR(ntsc.deep_idle_min_fps, 0.25, 1e-6);
+
+  const auto fallback = video::compute_min_fps_pacing(0.0, 0, 0);
+  EXPECT_DOUBLE_EQ(fallback.target_fps, 60.0);
+  EXPECT_NEAR(fallback.half_min_fps, 5.0, 1e-6);
+  EXPECT_NEAR(fallback.deep_idle_min_fps, 0.25, 1e-6);
+}
+
+TEST(DuplicateFramePacerTest, RealSixtyHzWithJitterNeverTriggersDuplicate) {
+  using namespace std::chrono;
+  const auto pacing = video::compute_min_fps_pacing(60.0, 60);
+  video::duplicate_frame_pacer_t pacer { pacing };
+
+  auto t = steady_clock::time_point {};
+  const double intervals_ms[] = { 16.7, 18.8, 14.9, 19.2, 15.1, 17.6, 16.2, 18.4 };
+  pacer.on_frame_encoded(t, true);
+
+  for (double gap_ms : intervals_ms) {
+    const auto after_encode = t + microseconds(2000);
+    const auto wait_ms = pacer.next_wait_timeout(after_encode).count();
+    EXPECT_GT(wait_ms, gap_ms - 2.0);
+
+    t += duration_cast<steady_clock::duration>(duration<double, std::milli>(gap_ms));
+    pacer.on_frame_encoded(t, true);
+  }
+}
+
+TEST(DuplicateFramePacerTest, LeakyBucketCapsAverageFpsWhenRealFrameFollowsDuplicate) {
+  using namespace std::chrono;
+  const auto pacing = video::compute_min_fps_pacing(60.0, 60);
+  video::duplicate_frame_pacer_t pacer { pacing };
+
+  auto now = steady_clock::time_point {};
+  pacer.on_frame_encoded(now, true);
+  int total_frames = 1;
+  auto next_real = now + milliseconds(26);
+
+  const auto end_time = now + seconds(2);
+  while (now < end_time) {
+    const auto wait = duration_cast<steady_clock::duration>(pacer.next_wait_timeout(now));
+    const auto dup_time = now + wait;
+    bool is_real = false;
+    if (next_real <= dup_time) {
+      now = next_real;
+      next_real += milliseconds(26);
+      is_real = true;
+    }
+    else {
+      now = dup_time;
+    }
+    pacer.on_frame_encoded(now, is_real);
+    ++total_frames;
+  }
+
+  const double avg_fps = static_cast<double>(total_frames - 1) / 2.0;
+  EXPECT_LE(avg_fps, 60.5);
+  EXPECT_GE(avg_fps, 38.0);
+}
+
+TEST(DuplicateFramePacerTest, StagedIdleRampsDownAndRequiresBurstToWakeActiveDuplicates) {
+  using namespace std::chrono;
+  const auto pacing = video::compute_min_fps_pacing(0.0, 60);
+  video::duplicate_frame_pacer_t pacer { pacing };
+
+  const auto t0 = steady_clock::time_point {};
+  pacer.on_frame_encoded(t0, true);
+
+  // Stage 1 (0-2s idle): stays responsive at ~40fps (25ms timeout)
+  EXPECT_NEAR(pacer.next_wait_timeout(t0).count(), 25.0, 0.2);
+
+  // Simulate duplicate at 2.1s idle -> Stage 2 (5fps, 200ms)
+  const auto t_stage2 = t0 + milliseconds(2100);
+  pacer.on_frame_encoded(t_stage2, false);
+  EXPECT_NEAR(pacer.next_wait_timeout(t_stage2).count(), 200.0, 0.2);
+
+  // Simulate duplicate at 10.1s idle -> Stage 3 (deep idle = 0.25fps, 4000ms)
+  const auto t_stage3 = t0 + milliseconds(10100);
+  pacer.on_frame_encoded(t_stage3, false);
+  EXPECT_NEAR(pacer.next_wait_timeout(t_stage3).count(), 4000.0, 0.5);
+
+  // Effective helper respects input boost, minimum_fps_target, and VRR 500ms keepalive
+  const std::chrono::duration<double, std::milli> base_ms { 33.33 };
+  EXPECT_NEAR(video::effective_stepped_idle_wait_time(pacer, t_stage3, base_ms, false, 0, false).count(), 4000.0, 0.5);
+  EXPECT_NEAR(video::effective_stepped_idle_wait_time(pacer, t_stage3, base_ms, false, 0, true).count(), 500.0, 0.1);
+  EXPECT_NEAR(video::effective_stepped_idle_wait_time(pacer, t_stage3, base_ms, true, 0, false).count(), 33.33, 0.01);
+  EXPECT_NEAR(video::effective_stepped_idle_wait_time(pacer, t_stage3, base_ms, false, 30, false).count(), 33.33, 0.01);
+
+  // A single sporadic real frame (e.g. blinking cursor) does NOT wake duplicate pacing back to 40fps.
+  const auto t_blink = t0 + milliseconds(10500);
+  pacer.on_frame_encoded(t_blink, true);
+  EXPECT_NEAR(pacer.next_wait_timeout(t_blink).count(), 4000.0, 0.5);
+
+  // Sustained motion burst (3 real frames within 250ms) wakes immediately back to Stage 1 (25ms).
+  pacer.on_frame_encoded(t_blink + milliseconds(17), true);
+  EXPECT_NEAR(pacer.next_wait_timeout(t_blink + milliseconds(17)).count(), 4000.0, 0.5);
+  const auto t_wake = t_blink + milliseconds(34);
+  pacer.on_frame_encoded(t_wake, true);
+  EXPECT_NEAR(pacer.next_wait_timeout(t_wake).count(), 25.0, 0.2);
+}
+
+TEST(DuplicateFramePacerTest, SporadicBlinkingCursorStillEntersDeepIdle) {
+  using namespace std::chrono;
+  const auto pacing = video::compute_min_fps_pacing(0.0, 60);
+  video::duplicate_frame_pacer_t pacer { pacing };
+
+  const auto t0 = steady_clock::time_point {};
+  pacer.on_frame_encoded(t0, true);
+
+  for (int i = 1; i <= 24; ++i) {
+    const auto t = t0 + milliseconds(i * 500);
+    pacer.on_frame_encoded(t, true);
+  }
+
+  const auto t_end = t0 + seconds(12);
+  EXPECT_NEAR(pacer.next_wait_timeout(t_end).count(), 4000.0, 0.5);
+}
+
+TEST(DuplicateFramePacerTest, VrrModeRespects500msKeepaliveDuringDeepIdle) {
+  using namespace std::chrono;
+  const auto pacing = video::compute_min_fps_pacing(0.0, 60);
+  video::duplicate_frame_pacer_t pacer { pacing };
+
+  const auto t0 = steady_clock::time_point {};
+  pacer.on_frame_encoded(t0, true);
+  const auto t_stage2 = t0 + milliseconds(2100);
+  pacer.on_frame_encoded(t_stage2, false);
+
+  const std::chrono::duration<double, std::milli> base_ms { 16.67 };
+  // Stage 2 (200ms) is under 500ms VRR keepalive, so VRR still allows 200ms wait.
+  EXPECT_NEAR(video::effective_stepped_idle_wait_time(pacer, t_stage2, base_ms, false, 0, true).count(), 200.0, 0.5);
+
+  const auto t_stage3 = t0 + milliseconds(10100);
+  pacer.on_frame_encoded(t_stage3, false);
+  // Stage 3 (4000ms) must be capped at video::vrr_idle_keepalive (500ms) when VRR is enabled.
+  EXPECT_NEAR(
+    video::effective_stepped_idle_wait_time(pacer, t_stage3, base_ms, false, 0, true).count(),
+    static_cast<double>(video::vrr_idle_keepalive.count()),
+    0.1);
+}

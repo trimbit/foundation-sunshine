@@ -22,6 +22,7 @@ extern "C" {
 // local includes
 #include "audio.h"
 #include "audio_default_wait.h"
+#include "audio_silence_gate.h"
 #include "audio_sink_plan.h"
 #include "audio_sink_switch.h"
 #include "config.h"
@@ -408,8 +409,11 @@ namespace audio {
       OPUS_APPLICATION_RESTRICTED_LOWDELAY,
       nullptr) };
 
-    opus_multistream_encoder_ctl(opus.get(), OPUS_SET_BITRATE(stream.bitrate));
-    opus_multistream_encoder_ctl(opus.get(), OPUS_SET_VBR(0));
+    const int effective_bitrate = config.bitrate > 0 ? config.bitrate : stream.bitrate;
+    const int use_vbr = config.flags[config_t::ENABLE_VBR] ? 1 : 0;
+
+    opus_multistream_encoder_ctl(opus.get(), OPUS_SET_BITRATE(effective_bitrate));
+    opus_multistream_encoder_ctl(opus.get(), OPUS_SET_VBR(use_vbr));
     opus_multistream_encoder_ctl(opus.get(), OPUS_SET_COMPLEXITY(10));
 
     // Note: In-band FEC (OPUS_SET_INBAND_FEC) is a SILK-only feature and has no effect
@@ -425,10 +429,19 @@ namespace audio {
 
     BOOST_LOG(info) << "Opus initialized: "sv << stream.sampleRate / 1000 << " kHz, "sv
                     << stream.channelCount << " channels, "sv
-                    << stream.bitrate / 1000 << " kbps (total), LOWDELAY"sv;
+                    << effective_bitrate / 1000 << " kbps ("sv
+                    << (use_vbr ? "VBR"sv : "CBR"sv) << ", "sv
+                    << config.packetDuration << "ms, "sv
+                    << (config.flags[config_t::CONTINUOUS_AUDIO] ? "continuous"sv : "silence-gated"sv)
+                    << "), LOWDELAY"sv;
 
     const int frame_size = config.packetDuration * stream.sampleRate / 1000;
+    silence_gate_t silence_gate { config.flags[config_t::CONTINUOUS_AUDIO], config.packetDuration };
     while (auto sample = samples->pop()) {
+      if (!silence_gate.should_send(*sample)) {
+        continue;
+      }
+
       buffer_t packet { 1400 };
 
       int bytes = opus_multistream_encode_float(opus.get(), sample->data(), frame_size, std::begin(packet), packet.size());

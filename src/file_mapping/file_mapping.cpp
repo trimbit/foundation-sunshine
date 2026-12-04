@@ -156,14 +156,23 @@ namespace file_mapping {
     }
 
     const auto dot = segment.find('.');
-    std::string base { segment.substr(0, dot) };
-    base = ascii_lower(std::move(base));
+    std::string_view base_view = segment.substr(0, dot);
+    while (!base_view.empty() && base_view.back() == ' ') {
+      base_view.remove_suffix(1);
+    }
+    if (base_view.empty()) {
+      return false;
+    }
+    std::string base = ascii_lower(std::string { base_view });
 
     static constexpr std::array reserved {
       "con",
       "prn",
       "aux",
       "nul",
+      "conin$",
+      "conout$",
+      "com0",
       "com1",
       "com2",
       "com3",
@@ -173,6 +182,10 @@ namespace file_mapping {
       "com7",
       "com8",
       "com9",
+      "com\xC2\xB9",
+      "com\xC2\xB2",
+      "com\xC2\xB3",
+      "lpt0",
       "lpt1",
       "lpt2",
       "lpt3",
@@ -181,7 +194,10 @@ namespace file_mapping {
       "lpt6",
       "lpt7",
       "lpt8",
-      "lpt9"
+      "lpt9",
+      "lpt\xC2\xB9",
+      "lpt\xC2\xB2",
+      "lpt\xC2\xB3"
     };
 
     return std::find(std::begin(reserved), std::end(reserved), base) != std::end(reserved);
