@@ -12,6 +12,8 @@ set(_LUMEN_EXT_HOST_SOURCES
     src/webrtc/clipboard_wire.cpp src/webrtc/clipboard_wire.h
     src/webrtc/webrtc_abr.cpp src/webrtc/webrtc_abr.h
     src/webrtc/webrtc_host.cpp src/webrtc/webrtc_host.h
+    src/webrtc/webrtc_protocol.cpp src/webrtc/webrtc_protocol.h
+    src/webrtc/webrtc_rtp.cpp src/webrtc/webrtc_rtp.h
     src/webrtc/webrtc_transport.cpp src/webrtc/webrtc_transport.h
     src/confighttp/webrtc.cpp src/confighttp/webrtc.h
     src/confighttp/play.cpp src/confighttp/play.h
