@@ -1,0 +1,467 @@
+name: Lumen Auto-Sync & Windows Patch Release
+
+# Automatically tracks upstream AlkaidLab/foundation-sunshine Latest releases,
+# rebases our decoupled Lumen commit stack onto the new release tag,
+# incrementally builds sunshine.exe + /play assets with MSYS2 clang + ccache,
+# overlays them onto upstream's official Portable-x64.zip (preserving upstream's
+# signed helpers, Panel GUI, drivers, and RTX Video HDR adapter), and publishes
+# complete WindowsInstaller.exe + Portable-x64.zip to this fork's GitHub Releases.
+
+on:
+  schedule:
+    # Check upstream Latest release every 6 hours (runs fast on ubuntu-latest).
+    - cron: '17 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      upstream_tag:
+        description: 'Optional upstream release tag (empty = latest stable Latest release, e.g. v2026.1204.13405.杂鱼)'
+        type: string
+        required: false
+        default: ''
+      force_rebuild:
+        description: 'Rebuild and overwrite release even if lumen-<tag> already exists'
+        type: boolean
+        required: false
+        default: false
+      publish_release:
+        description: 'Publish GitHub Release on this fork'
+        type: boolean
+        required: false
+        default: true
+
+concurrency:
+  group: lumen-auto-sync
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: AlkaidLab/foundation-sunshine
+  LUMEN_BRANCH: lumen-main
+  TOOLCHAIN: clang
+
+jobs:
+  sync:
+    name: Check & Rebase Upstream
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      issues: write
+    outputs:
+      should_build: ${{ steps.plan.outputs.should_build }}
+      upstream_tag: ${{ steps.plan.outputs.upstream_tag }}
+      release_tag: ${{ steps.plan.outputs.release_tag }}
+      portable_asset_name: ${{ steps.plan.outputs.portable_asset_name }}
+      portable_asset_url: ${{ steps.plan.outputs.portable_asset_url }}
+      build_sha: ${{ steps.rebase.outputs.build_sha }}
+      is_prerelease: ${{ steps.plan.outputs.is_prerelease }}
+    steps:
+      - name: Resolve target upstream release
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.upstream_tag }}
+          FORCE_REBUILD: ${{ inputs.force_rebuild }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$INPUT_TAG" ]]; then
+            ENC_TAG="$(python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$INPUT_TAG")"
+            REL_JSON="$(gh api "repos/${UPSTREAM_REPO}/releases/tags/${ENC_TAG}")"
+          else
+            REL_JSON="$(gh api "repos/${UPSTREAM_REPO}/releases/latest")"
+          fi
+
+          UPSTREAM_TAG="$(jq -r '.tag_name' <<<"$REL_JSON")"
+          IS_PRERELEASE="$(jq -r '.prerelease' <<<"$REL_JSON")"
+          PORTABLE_NAME="$(jq -r '.assets[] | select(.name | test("Portable-x64\\.zip$")) | .name' <<<"$REL_JSON" | head -n 1)"
+          PORTABLE_URL="$(jq -r '.assets[] | select(.name | test("Portable-x64\\.zip$")) | .browser_download_url' <<<"$REL_JSON" | head -n 1)"
+
+          if [[ -z "$UPSTREAM_TAG" || "$UPSTREAM_TAG" == "null" ]]; then
+            echo "Could not resolve upstream release tag." >&2
+            exit 1
+          fi
+
+          if [[ -z "$PORTABLE_NAME" || -z "$PORTABLE_URL" ]]; then
+            echo "Upstream release ${UPSTREAM_TAG} does not have Portable-x64.zip yet; skipping this cycle."
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          RELEASE_TAG="lumen-${UPSTREAM_TAG}"
+          echo "upstream_tag=${UPSTREAM_TAG}" >> "$GITHUB_OUTPUT"
+          echo "release_tag=${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
+          echo "portable_asset_name=${PORTABLE_NAME}" >> "$GITHUB_OUTPUT"
+          echo "portable_asset_url=${PORTABLE_URL}" >> "$GITHUB_OUTPUT"
+          echo "is_prerelease=${IS_PRERELEASE}" >> "$GITHUB_OUTPUT"
+
+          if [[ "$FORCE_REBUILD" != "true" ]] && gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release ${RELEASE_TAG} already exists on ${GITHUB_REPOSITORY}; nothing to do."
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "Will sync and build ${RELEASE_TAG} (upstream ${UPSTREAM_TAG}, portable=${PORTABLE_NAME})"
+          echo "should_build=true" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout Lumen branch
+        if: steps.plan.outputs.should_build == 'true'
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ env.LUMEN_BRANCH }}
+          fetch-depth: 0
+          token: ${{ github.token }}
+
+      - name: Rebase decoupled stack onto upstream release tag
+        id: rebase
+        if: steps.plan.outputs.should_build == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPSTREAM_TAG: ${{ steps.plan.outputs.upstream_tag }}
+          RELEASE_TAG: ${{ steps.plan.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git remote remove upstream 2>/dev/null || true
+          git remote add upstream "https://github.com/${UPSTREAM_REPO}.git"
+          git fetch --no-tags upstream master "refs/tags/${UPSTREAM_TAG}:refs/tags/${UPSTREAM_TAG}"
+
+          TARGET_SHA="$(git rev-parse "${UPSTREAM_TAG}^{commit}")"
+          CURRENT_BASE="$(git merge-base HEAD upstream/master)"
+          COMMIT_COUNT="$(git rev-list --count "${CURRENT_BASE}..HEAD")"
+
+          echo "Current base: ${CURRENT_BASE}"
+          echo "Target tag ${UPSTREAM_TAG} -> ${TARGET_SHA}"
+          echo "Replaying ${COMMIT_COUNT} Lumen commits..."
+
+          if [[ "$COMMIT_COUNT" -eq 0 ]]; then
+            echo "ERROR: No Lumen extension commits found above upstream/master!" >&2
+            exit 1
+          fi
+
+          if [[ "$CURRENT_BASE" != "$TARGET_SHA" ]]; then
+            if ! git rebase --onto "$TARGET_SHA" "$CURRENT_BASE" HEAD; then
+              CONFLICTS="$(git diff --name-only --diff-filter=U || true)"
+              git rebase --abort || true
+              ISSUE_TITLE="[Auto-Sync Conflict] ${UPSTREAM_TAG}"
+              BODY=$(cat <<EOF
+          Automatic rebase of \`${LUMEN_BRANCH}\` onto upstream release \`${UPSTREAM_TAG}\` (\`${TARGET_SHA}\`) encountered merge conflicts.
+
+          ### Conflicted files
+          \`\`\`
+          ${CONFLICTS}
+          \`\`\`
+
+          ### Local resolution (3-5 min)
+          \`\`\`bash
+          ./scripts/sync-upstream.sh ${UPSTREAM_TAG}
+          # resolve conflicts, then:
+          git push --force-with-lease origin ${LUMEN_BRANCH}
+          \`\`\`
+          Once pushed, re-run **Lumen Auto-Sync & Windows Patch Release** from the Actions tab.
+          EOF
+          )
+              EXISTING="$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "\"${ISSUE_TITLE}\" in:title" --json number -q '.[0].number // empty' || true)"
+              if [[ -n "$EXISTING" ]]; then
+                gh issue comment "$EXISTING" --repo "$GITHUB_REPOSITORY" --body "$BODY" || true
+              else
+                gh issue create --repo "$GITHUB_REPOSITORY" --title "$ISSUE_TITLE" --body "$BODY" || true
+              fi
+              echo "::error::Rebase conflict onto ${UPSTREAM_TAG}: ${CONFLICTS}"
+              exit 1
+            fi
+          fi
+
+          BUILD_SHA="$(git rev-parse HEAD)"
+          echo "build_sha=${BUILD_SHA}" >> "$GITHUB_OUTPUT"
+
+          # Always push the exact build commit to lumen-build so Job 2 can check it out cleanly.
+          git push --force origin "HEAD:refs/heads/lumen-build"
+
+          # Only fast-forward/advance lumen-main when target is newer than or equal to current base
+          # (prevents manual builds of older tags from rewinding lumen-main).
+          if git merge-base --is-ancestor "$CURRENT_BASE" "$TARGET_SHA"; then
+            git push --force-with-lease origin "HEAD:refs/heads/${LUMEN_BRANCH}"
+          else
+            echo "Target ${UPSTREAM_TAG} is older than ${LUMEN_BRANCH} base; left ${LUMEN_BRANCH} unchanged."
+          fi
+
+  build_and_package:
+    name: Build & Package Windows Patch
+    needs: [sync]
+    if: needs.sync.outputs.should_build == 'true'
+    runs-on: windows-latest
+    permissions:
+      contents: write
+      actions: write
+    steps:
+      - name: Keep LF line endings
+        shell: bash
+        run: git config --global core.autocrlf false
+
+      - name: Checkout build commit
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.sync.outputs.build_sha }}
+          persist-credentials: false
+
+      - name: Init Windows submodules
+        shell: bash
+        run: scripts/ci/init-submodules.sh windows
+
+      - name: Setup MSYS2 Windows toolchain
+        uses: ./.github/actions/windows-toolchain
+        with:
+          toolchain: ${{ env.TOOLCHAIN }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version-file: .node-version
+
+      - name: Test & build standalone /play UI
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          node --test tests/web/*.mjs
+          New-Item -ItemType Directory -Force -Path build/assets/play | Out-Null
+          Push-Location src_assets/common/play
+          npm ci
+          $env:PLAY_OUT_DIR = "${{ github.workspace }}\build\assets\play"
+          npm run build
+          Pop-Location
+          if (-not (Test-Path build/assets/play/index.html)) {
+            throw "build/assets/play/index.html was not produced"
+          }
+
+      - name: Cache Inno Setup 6.7.3
+        id: inno-cache
+        uses: actions/cache@v6
+        with:
+          path: C:\Program Files (x86)\Inno Setup 6
+          key: inno-setup-6.7.3
+
+      - name: Install Inno Setup 6.7.3
+        if: steps.inno-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $url = "https://github.com/jrsoftware/issrc/releases/download/is-6_7_3/innosetup-6.7.3.exe"
+          $installer = "$env:TEMP\innosetup.exe"
+          Invoke-WebRequest -Uri $url -OutFile $installer
+          $signature = Get-AuthenticodeSignature -FilePath $installer
+          if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.GetNameInfo([System.Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false) -cne 'Pyrsys B.V.') {
+            throw "Unexpected Inno Setup installer signature: $($signature.Status)"
+          }
+          Start-Process -FilePath $installer -ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP-' -Wait
+
+      - name: Add Inno Setup to PATH
+        shell: pwsh
+        run: echo "C:\Program Files (x86)\Inno Setup 6" >> $env:GITHUB_PATH
+
+      - name: Restore ccache
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ github.workspace }}\.ccache
+          key: lumen-ccache-win-${{ env.TOOLCHAIN }}-${{ github.run_id }}
+          restore-keys: |
+            lumen-ccache-win-${{ env.TOOLCHAIN }}-
+            lumen-ccache-win-
+
+      - name: Download & extract upstream Portable-x64.zip base
+        shell: msys2 {0}
+        env:
+          PORTABLE_URL: ${{ needs.sync.outputs.portable_asset_url }}
+        run: |
+          set -euo pipefail
+          mkdir -p build/upstream_extract build/cpack_artifacts
+          echo "Downloading upstream base package: ${PORTABLE_URL}"
+          curl -fSL "$PORTABLE_URL" -o build/upstream-portable.zip
+          cmake -E chdir build/upstream_extract cmake -E tar xf ../upstream-portable.zip
+          rm -rf build/inno_staging
+          if [[ -d build/upstream_extract/Sunshine ]]; then
+            mv build/upstream_extract/Sunshine build/inno_staging
+          else
+            mv build/upstream_extract build/inno_staging
+          fi
+          test -f build/inno_staging/assets/gui/sunshine-gui.exe
+
+      - name: Configure & build sunshine.exe + Lumen unit tests
+        shell: msys2 {0}
+        env:
+          BRANCH: ${{ env.LUMEN_BRANCH }}
+          BUILD_VERSION: ${{ needs.sync.outputs.upstream_tag }}
+          COMMIT: ${{ needs.sync.outputs.build_sha }}
+          SUNSHINE_BUILD_COMMIT: ${{ needs.sync.outputs.build_sha }}
+          SUNSHINE_BUILD_BRANCH: ${{ env.LUMEN_BRANCH }}
+          SUNSHINE_BUILD_CHANNEL: stable
+          SUNSHINE_BUILD_BUILDER: ci
+          SUNSHINE_BUILD_CI_RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          CCACHE_DIR: ${{ github.workspace }}\.ccache
+          CCACHE_MAXSIZE: 2G
+          CCACHE_COMPILERCHECK: content
+          CCACHE_SLOPPINESS: pch_defines,time_macros
+        run: |
+          set -euo pipefail
+          ccache --zero-stats
+          export SOURCE_DATE_EPOCH="$(git log -1 --pretty=%ct)"
+          GUI_DIR_WIN="$(cygpath -m "$PWD/build/inno_staging/assets/gui")"
+
+          compiler=(-DSUNSHINE_PRECOMPILED_HEADERS=ON)
+          if [[ "$TOOLCHAIN" == clang ]]; then
+            compiler=(-DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=lld -DCMAKE_SHARED_LINKER_FLAGS=-fuse-ld=lld -DSUNSHINE_PRECOMPILED_HEADERS=ON)
+          fi
+
+          cmake \
+            -B build \
+            -G Ninja \
+            -S . \
+            "${compiler[@]}" \
+            -DBUILD_DOCS=OFF \
+            -DBUILD_TESTS=ON \
+            -DBUILD_TRAY_TESTS=OFF \
+            -DBUILD_WEB_UI=OFF \
+            -DBUILD_PLAY_UI=OFF \
+            -DFETCH_GUI=OFF \
+            "-DGUI_DIR=${GUI_DIR_WIN}" \
+            -DSUNSHINE_ENABLE_WEBRTC=ON \
+            -DSUNSHINE_RTX_HDR=OFF \
+            -DDRIVER_DEPS_REQUIRED=OFF \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DSUNSHINE_ASSETS_DIR=assets \
+            -DSUNSHINE_PUBLISHER_NAME='${{ github.repository_owner }}' \
+            -DSUNSHINE_PUBLISHER_WEBSITE='https://github.com/${{ github.repository }}' \
+            -DSUNSHINE_PUBLISHER_ISSUE_URL='https://github.com/${{ github.repository }}/issues'
+
+          cmake --build build --target \
+            sunshine \
+            silence_gate_unit_tests \
+            video_stepped_idle_unit_tests \
+            webrtc_transport_unit_tests \
+            web_files_unit_tests
+
+          echo "=== ccache stats ==="
+          ccache --show-stats | tee -a "$GITHUB_STEP_SUMMARY"
+
+          echo "=== Running Lumen C++ unit tests ==="
+          ./build/tests/silence_gate_unit_tests.exe
+          ./build/tests/video_stepped_idle_unit_tests.exe
+          ./build/tests/webrtc_transport_unit_tests.exe
+          ./build/tests/web_files_unit_tests.exe
+
+      - name: Save ccache
+        if: always()
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ github.workspace }}\.ccache
+          key: lumen-ccache-win-${{ env.TOOLCHAIN }}-${{ github.run_id }}
+
+      - name: Prune stale ccache entries
+        if: success()
+        continue-on-error: true
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $current = "lumen-ccache-win-${{ env.TOOLCHAIN }}-${{ github.run_id }}"
+          $all = @(gh api --paginate "repos/$env:GITHUB_REPOSITORY/actions/caches?per_page=100" --jq '.actions_caches[] | select(.key | startswith("lumen-ccache-win-")) | [.id, .key] | @tsv' |
+            Where-Object { $_ } |
+            ForEach-Object { $p = $_ -split "`t"; [pscustomobject]@{ Id = $p[0]; Key = $p[1] } })
+          if ($all.Key -notcontains $current) { exit 0 }
+          foreach ($entry in ($all | Where-Object { $_.Key -ne $current })) {
+            gh cache delete $entry.Id --repo $env:GITHUB_REPOSITORY
+          }
+
+      - name: Overlay upstream Portable-x64.zip & package full WindowsInstaller.exe + Portable-x64.zip
+        shell: msys2 {0}
+        env:
+          UPSTREAM_TAG: ${{ needs.sync.outputs.upstream_tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts build/cpack_artifacts
+
+          # Strip debug info from freshly built sunshine.exe and overlay onto upstream base
+          cp build/sunshine.exe build/sunshine-stripped.exe
+          strip --strip-debug build/sunshine-stripped.exe
+          python3 tools/pe_symbols.py build/sunshine-stripped.exe
+          cp -f build/sunshine-stripped.exe build/inno_staging/sunshine.exe
+
+          # Overlay freshly built standalone /play UI
+          rm -rf build/inno_staging/assets/play
+          mkdir -p build/inno_staging/assets/play
+          cp -r build/assets/play/. build/inno_staging/assets/play/
+
+          test -f build/inno_staging/sunshine.exe
+          test -f build/inno_staging/assets/play/index.html
+          test -f build/sunshine_installer.iss
+
+          # Preserve upstream mat-capture files in the Inno Setup script if present in the base zip
+          if [[ -f build/inno_staging/tools/mat-capture/sunshine-plugin-mat-capture.exe ]]; then
+            sed -i 's/^#if 0$/#if 1/' build/sunshine_installer.iss
+          fi
+
+          # Build full WindowsInstaller.exe via Inno Setup
+          "/c/Program Files (x86)/Inno Setup 6/ISCC.exe" build/sunshine_installer.iss
+
+          SAFE_TAG="${UPSTREAM_TAG#v}"
+          INSTALLER_OUT="artifacts/Sunshine-Lumen.${SAFE_TAG}.WindowsInstaller.exe"
+          PORTABLE_OUT="artifacts/Sunshine-Lumen.${SAFE_TAG}.Portable-x64.zip"
+
+          cp build/cpack_artifacts/Sunshine-engine.exe "$INSTALLER_OUT"
+
+          # Pack complete Portable-x64.zip with top-level Sunshine/ directory
+          rm -rf build/portable_pack
+          mkdir -p build/portable_pack
+          cp -a build/inno_staging build/portable_pack/Sunshine
+          (cd build/portable_pack && cmake -E tar cf "../../${PORTABLE_OUT}" --format=zip Sunshine)
+
+          (cd artifacts && sha256sum "Sunshine-Lumen.${SAFE_TAG}.WindowsInstaller.exe" "Sunshine-Lumen.${SAFE_TAG}.Portable-x64.zip" > SHA256SUMS.txt)
+          ls -lh artifacts/
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: lumen-windows-packages-${{ needs.sync.outputs.upstream_tag }}
+          path: artifacts/*
+          retention-days: 7
+
+      - name: Publish GitHub Release
+        if: github.event_name == 'schedule' || inputs.publish_release == true
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPSTREAM_TAG: ${{ needs.sync.outputs.upstream_tag }}
+          RELEASE_TAG: ${{ needs.sync.outputs.release_tag }}
+          IS_PRERELEASE: ${{ needs.sync.outputs.is_prerelease }}
+          BUILD_SHA: ${{ needs.sync.outputs.build_sha }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $notes = @"
+          Automated Lumen WebRTC / Play / Web Files build rebased onto upstream [``$env:UPSTREAM_TAG``](https://github.com/$env:UPSTREAM_REPO/releases/tag/$env:UPSTREAM_TAG).
+
+          - **Base**: ``$env:UPSTREAM_TAG`` (official upstream GUI, Panel, drivers, and RTX/DLSS adapters preserved)
+          - **Build commit**: ``$env:BUILD_SHA``
+          - **Install / Upgrade**: Download ``WindowsInstaller.exe`` and run directly to upgrade in place (existing config and Moonlight pairings are preserved).
+          "@
+
+          $exists = $false
+          try {
+            gh release view $env:RELEASE_TAG --repo $env:GITHUB_REPOSITORY 2>$null | Out-Null
+            if ($LASTEXITCODE -eq 0) { $exists = $true }
+          } catch {}
+
+          $files = Get-ChildItem artifacts -File | Select-Object -ExpandProperty FullName
+          if ($exists) {
+            gh release upload $env:RELEASE_TAG @files --clobber --repo $env:GITHUB_REPOSITORY
+            gh release edit $env:RELEASE_TAG --notes $notes --repo $env:GITHUB_REPOSITORY
+          } else {
+            $args = @('release', 'create', $env:RELEASE_TAG) + $files + @(
+              '--repo', $env:GITHUB_REPOSITORY,
+              '--target', $env:BUILD_SHA,
+              '--title', "Lumen Sunshine ($env:UPSTREAM_TAG)",
+              '--notes', $notes
+            )
+            if ($env:IS_PRERELEASE -eq 'true') {
+              $args += '--prerelease'
+            }
+            & gh @args
+          }
