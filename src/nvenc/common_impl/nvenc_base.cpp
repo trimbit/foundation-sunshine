@@ -356,7 +356,7 @@ namespace nvenc {
         else {
           enc_config.rcParams.targetQuality = static_cast<uint8_t>(config.target_quality);
         }
-        BOOST_LOG(info) << "NvEnc: VBR mode with target quality " << enc_config.rcParams.targetQuality;
+        BOOST_LOG(info) << "NvEnc: VBR mode with target quality " << static_cast<unsigned>(enc_config.rcParams.targetQuality);
       }
       else {
         enc_config.rcParams.targetQuality = 0;  // Automatic
@@ -370,8 +370,9 @@ namespace nvenc {
       }
     }
     
+    const bool is_vbr_rc = (enc_config.rcParams.rateControlMode == NV_ENC_PARAMS_RC_VBR);
     enc_config.rcParams.zeroReorderDelay = 1;
-    enc_config.rcParams.lowDelayKeyFrameScale = 1;
+    enc_config.rcParams.lowDelayKeyFrameScale = nvenc::compute_low_delay_keyframe_scale(is_vbr_rc);
     enc_config.rcParams.multiPass = config.two_pass == nvenc_two_pass::quarter_resolution ? NV_ENC_TWO_PASS_QUARTER_RESOLUTION :
                                     config.two_pass == nvenc_two_pass::full_resolution    ? NV_ENC_TWO_PASS_FULL_RESOLUTION :
                                                                                             NV_ENC_MULTI_PASS_DISABLED;
@@ -441,10 +442,12 @@ namespace nvenc {
     if (get_encoder_cap(NV_ENC_CAPS_SUPPORT_CUSTOM_VBV_BUF_SIZE)) {
       // Use effective framerate for VBV buffer calculation (supports NTSC fractional framerates)
       double effective_fps = client_config.get_effective_framerate();
-      enc_config.rcParams.vbvBufferSize = static_cast<uint32_t>(client_config.bitrate * 1000 / effective_fps);
-      if (config.vbv_percentage_increase > 0) {
-        enc_config.rcParams.vbvBufferSize += enc_config.rcParams.vbvBufferSize * config.vbv_percentage_increase / 100;
-      }
+      enc_config.rcParams.vbvBufferSize = nvenc::compute_initial_vbv_buffer_size_bits(
+        client_config.bitrate,
+        effective_fps,
+        config.vbv_percentage_increase,
+        is_vbr_rc);
+      enc_config.rcParams.vbvInitialDelay = enc_config.rcParams.vbvBufferSize;
     }
 
     auto set_h264_hevc_common_format_config = [&](auto &format_config) {
@@ -1051,6 +1054,7 @@ namespace nvenc {
     // 同步缩放 VBV 缓冲区（AVC / HEVC / AV1 通用），避免高码率仍受限于旧帧缓冲窗口
     if (rc_plan.update_vbv) {
       enc_config.rcParams.vbvBufferSize = rc_plan.vbv_buffer_size_bits;
+      enc_config.rcParams.vbvInitialDelay = rc_plan.vbv_buffer_size_bits;
       BOOST_LOG(debug) << "NvEnc: VBV缓冲区调整为 " << rc_plan.vbv_buffer_size_bits / 1000 << " Kbps";
     }
 
@@ -1076,6 +1080,7 @@ namespace nvenc {
     current_enc_config.rcParams.maxBitRate = rc_plan.max_bitrate_bps;
     if (rc_plan.update_vbv) {
       current_enc_config.rcParams.vbvBufferSize = rc_plan.vbv_buffer_size_bits;
+      current_enc_config.rcParams.vbvInitialDelay = rc_plan.vbv_buffer_size_bits;
     }
 
     const char *codec_name = is_hevc ? "HEVC" : (is_av1 ? "AV1" : "AVC");

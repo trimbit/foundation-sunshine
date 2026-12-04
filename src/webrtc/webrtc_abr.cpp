@@ -87,6 +87,10 @@ namespace webrtc {
       (state.last_adjust_time == std::chrono::steady_clock::time_point {}) ||
       (now - state.last_adjust_time) >= std::chrono::seconds(kLowLatencyCooldownSec);
 
+    const int effective_max = (remb_cap_kbps > 0) ?
+                                std::clamp(remb_cap_kbps, min_kbps, max_bitrate_kbps) :
+                                max_bitrate_kbps;
+
     int target = 0;
     std::string reason = "stable";
 
@@ -110,13 +114,15 @@ namespace webrtc {
         if (rtt_elevated) {
           return { 0, "rtt_hold", true };
         }
-        const int effective_max = (remb_cap_kbps > 0) ?
-                                    std::clamp(remb_cap_kbps, min_kbps, max_bitrate_kbps) :
-                                    max_bitrate_kbps;
         if (cur_kbps >= effective_max) {
           return { 0, "remb_capped", rtt_elevated };
         }
-        target = std::clamp(base_suggested_kbps, min_kbps, effective_max);
+        // Foundation's fallback probe_up uses +5%, which is < kMinStepKbps (250)
+        // whenever cur_kbps < 5000 (e.g. 2000 -> 2100, 3415 -> 3585). Lift small
+        // upward probes to at least kMinStepKbps (clamped to effective_max) so
+        // low-bitrate sessions do not permanently deadlock below 5000 Kbps.
+        const int min_probe_target = std::min(effective_max, cur_kbps + kMinStepKbps);
+        target = std::clamp(std::max(base_suggested_kbps, min_probe_target), min_kbps, effective_max);
         reason = base_reason.empty() ? std::string("probe_up") : std::string(base_reason);
       }
       else {
@@ -126,7 +132,10 @@ namespace webrtc {
     }
 
     if (target <= 0 || target == cur_kbps ||
-        (std::abs(target - cur_kbps) < kMinStepKbps && target != min_kbps && target != max_bitrate_kbps)) {
+        (std::abs(target - cur_kbps) < kMinStepKbps &&
+         target != min_kbps &&
+         target != max_bitrate_kbps &&
+         target != effective_max)) {
       return { 0, "stable", rtt_elevated };
     }
 
