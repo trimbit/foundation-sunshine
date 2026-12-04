@@ -32,6 +32,7 @@
 #include "src/text_context/http.h"
 #include "src/tray/tray_http.h"
 #include "src/widget_http.h"
+#include "src/lumen_ext/confighttp_ext.h"
 
 namespace confighttp {
   void
@@ -71,6 +72,7 @@ namespace confighttp {
       [](file_transfer_http::resp_https_t resp, file_transfer_http::req_https_t req) {
         return authenticate(std::move(resp), std::move(req));
       });
+    lumen_ext::register_confighttp_routes(server);
     text_context::http::register_routes(server,
       [](text_context::http::resp_https_t resp, text_context::http::req_https_t req) {
         const auto address = net::addr_to_normalized_string(req->remote_endpoint().address());
