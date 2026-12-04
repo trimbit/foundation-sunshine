@@ -33,6 +33,7 @@
 #include "rtsp.h"
 #include "streaming/bitrate.h"
 #include "utility.h"
+#include "lumen_ext/config_ext.h"
 
 #include "display_device/parsed_config.h"
 #include "doctor/doctor.h"
@@ -1261,6 +1262,7 @@ namespace config {
 
   void
   apply_config(std::unordered_map<std::string, std::string> &&vars) {
+    lumen_ext::log_and_apply_stream_config(vars, modified_config_settings);
     for (auto &[name, val] : vars) {
       const auto log_value = (name == "file_mappings" || name == "widget_token") && !val.empty() ? "<redacted>"s : val;
       BOOST_LOG(info) << "config: '"sv << name << "' = "sv << log_value;
@@ -2200,6 +2202,7 @@ namespace config {
         if (readonlyFields.count(key)) {
           continue;
         }
+        if (lumen_ext::is_readonly_config_key(key)) continue;
         // 跳过受保护字段（稍后用本地值覆盖）
         if (protectedFields.count(key)) {
           continue;
@@ -2224,6 +2227,7 @@ namespace config {
           resultMap.insert(*clients);
         }
       }
+      lumen_ext::preserve_masked_secrets(fullConfig, originalMap, resultMap);
 
       // 添加受保护字段（使用本地配置文件中的原有值）
       for (const auto &field : protectedFields) {

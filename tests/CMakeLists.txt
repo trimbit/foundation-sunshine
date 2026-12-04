@@ -1714,6 +1714,8 @@ if (WIN32)
             ${TRUEHDR_ADAPTER_LOADER_TEST_SOURCE})
 endif ()
 
+include("${CMAKE_SOURCE_DIR}/cmake/lumen_ext/tests_exclude.cmake")
+
 if(SUNSHINE_SHARED_HOST_OBJECTS_ENABLED)
     # The host sources are compiled once (sunshine_host_objects); only the files that depend on test-only
     # definitions are compiled again here, with them.
@@ -1958,3 +1960,5 @@ target_compile_options(crash_unit_tests PRIVATE $<$<COMPILE_LANGUAGE:CXX>:${SUNS
 set_target_properties(crash_unit_tests PROPERTIES CXX_STANDARD 23)
 add_test(NAME crash_unit_tests COMMAND crash_unit_tests)
 set_tests_properties(crash_unit_tests PROPERTIES TIMEOUT 120)
+
+include("${CMAKE_SOURCE_DIR}/cmake/lumen_ext/tests.cmake")

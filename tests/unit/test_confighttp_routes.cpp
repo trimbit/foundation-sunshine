@@ -157,6 +157,11 @@ TEST_F(ConfigHttpRoutes, PreservesThePreSplitRouteInventory) {
 #endif
     expected.emplace(entry.at("pattern").get<std::string>(), entry.at("method").get<std::string>());
   }
+  if (std::ifstream ext_file(std::filesystem::path(SUNSHINE_SOURCE_DIR) / "tests/fixtures/lumen_routes.json"); ext_file.is_open()) {
+    for (const auto &entry : nlohmann::json::parse(ext_file)) {
+      expected.emplace(entry.at("pattern").get<std::string>(), entry.at("method").get<std::string>());
+    }
+  }
   EXPECT_EQ(inventory(*server), expected);
   ASSERT_EQ(server->default_resource.size(), 1);
   EXPECT_TRUE(server->default_resource.at("GET"));

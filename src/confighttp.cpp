@@ -8,6 +8,7 @@
 #include "confighttp/local_auth_token.h"
 #include "confighttp/routes.h"
 #include "confighttp/types.h"
+#include "lumen_ext/confighttp_ext.h"
 #include "globals.h"
 #include "image_enhancement/api.h"
 #include "file_handler.h"
@@ -182,6 +183,7 @@ namespace confighttp {
     local_auth_token::stop_monitor();
     ai::http::shutdown_streams();
     image_enhancement::api::shutdown();
+    lumen_ext::shutdown_confighttp();
     ::sparxie::stop_art_refresh();
     server.stop();
     if (loopback_server) {

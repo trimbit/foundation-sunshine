@@ -27,6 +27,7 @@
 #include "src/telemetry/telemetry.h"
 #include "src/utility.h"
 #include "src/video.h"
+#include "src/lumen_ext/config_ext.h"
 #include <boost/property_tree/json_parser.hpp>
 #include <chrono>
 #include <sstream>
@@ -123,9 +124,13 @@ namespace confighttp::configuration {
             name == "windows_build" || name == "widget_token_configured") {
           continue;
         }
+        if (lumen_ext::is_omitted_config_key(name)) {
+          continue;
+        }
         outputTree.put(std::move(name), std::move(value));
       }
       outputTree.put("widget_token_configured", !config::sunshine.widget_token.empty());
+      lumen_ext::put_config_status_flags(outputTree);
 
 #ifdef _WIN32
       const auto vsync = nvprefs_instance.status();

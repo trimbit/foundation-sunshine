@@ -173,6 +173,13 @@ namespace config {
     int wan_encryption_mode;
     bool fec_auto = false;
     int fec_auto_max_percentage = 50;
+
+    std::string webrtc_ice_servers;
+    std::string webrtc_turn_username;
+    std::string webrtc_turn_password;
+    std::string webrtc_turn_secret;
+    std::string webrtc_port_range;
+    std::string web_file_transfer_dir;
   };
 
   // Sleep mode options for PC sleep command
