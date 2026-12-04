@@ -33,7 +33,6 @@
 
 // local includes
 #include "clipboard_wire.h"
-#include "webrtc_abr.h"
 #include "webrtc_host.h"
 #include "webrtc_protocol.h"
 #include "webrtc_rtp.h"
@@ -151,8 +150,7 @@ namespace webrtc {
           target_video_bitrate_kbps_ {std::max(1000, cfg_.initial_video_bitrate_kbps)},
           configured_total_bitrate_kbps_ {std::max(kMinBitrateKbps, cfg_.configured_total_bitrate_kbps)},
           rtx_cache_ {512, 30ms},
-          enable_abr_ {cfg_.enable_abr},
-          abr_session_ {cfg_.client_key} {
+          enable_abr_ {cfg_.enable_abr} {
         auto built = create_video_rtp_packetizer(video_rtp_packetizer_config_t {
           .use_hevc = cfg_.use_hevc,
           .ssrc = cfg_.video_ssrc,
@@ -278,13 +276,6 @@ namespace webrtc {
               }
               if (flushed_cached_idr) {
                 self->pacer_cv_.notify_one();
-              }
-              {
-                std::lock_guard lg {self->remb_mutex_};
-                const auto now = std::chrono::steady_clock::now();
-                self->remb_controller_.mark_started(now);
-                self->last_send_rate_sample_time_ = now;
-                self->last_send_rate_sample_bytes_ = self->total_video_wire_bytes_sent_.load(std::memory_order_relaxed);
               }
               BOOST_LOG(info) << "WebRTC ["sv << self->cfg_.session_id
                               << "]: video track open (cached_idr="sv << (flushed_cached_idr ? "flushed"sv : "none"sv)
@@ -625,6 +616,23 @@ namespace webrtc {
         return closed_.load(std::memory_order_acquire);
       }
 
+      void configure_native_abr(bool enabled, int cur_kbps, int ceil_kbps) {
+        if (!enabled) {
+          abr::disable(cfg_.client_key);
+          return;
+        }
+        const int max_kbps = std::max(kMinBitrateKbps, ceil_kbps);
+        const int min_kbps = std::min(2000, max_kbps);
+        abr::config_t cfg {};
+        cfg.enabled = true;
+        cfg.mode = abr::mode_e::BALANCED;
+        cfg.min_bitrate_kbps = min_kbps;
+        cfg.max_bitrate_kbps = max_kbps;
+        cfg.client_min_kbps = min_kbps;
+        cfg.client_max_kbps = max_kbps;
+        abr::enable(cfg_.client_key, cfg, std::clamp(cur_kbps, min_kbps, max_kbps), cfg_.app_name);
+      }
+
       void notify_stream_started() {
         if (enable_abr_.load(std::memory_order_acquire)) {
           if (auto ss = lock_stream_session()) {
@@ -632,7 +640,7 @@ namespace webrtc {
             const int ceil_kbps = std::max(cur, configured_total_bitrate_kbps_.load(std::memory_order_relaxed));
             const int host_cap = config::host_max_bitrate_kbps();
             const int effective_ceil = (host_cap > 0) ? std::min(ceil_kbps, host_cap) : ceil_kbps;
-            abr_session_.configure(true, std::min(2000, effective_ceil), effective_ceil, cur, cfg_.app_name);
+            configure_native_abr(true, cur, effective_ceil);
           }
         }
         if (video_open_.load(std::memory_order_acquire) && !closed_.load(std::memory_order_acquire)) {
@@ -648,6 +656,7 @@ namespace webrtc {
         const bool external_close = !stopping_by_manager_.load(std::memory_order_acquire);
 
         cancel_connect_timeout();
+        abr::cleanup(cfg_.client_key);
         {
           std::lock_guard vlock {video_send_mutex_};
           video_open_.store(false, std::memory_order_release);
@@ -915,7 +924,11 @@ namespace webrtc {
               const int actual = stream::session::current_total_bitrate_kbps(*ss);
               if (ok) {
                 configured_total_bitrate_kbps_.store(req_kbps, std::memory_order_relaxed);
-                abr_session_.note_manual_bitrate(actual, config::host_max_bitrate_kbps(), std::chrono::steady_clock::now());
+                if (enable_abr_.load(std::memory_order_acquire)) {
+                  const int host_cap = config::host_max_bitrate_kbps();
+                  const int effective_ceil = (host_cap > 0) ? std::min(actual, host_cap) : actual;
+                  configure_native_abr(true, actual, effective_ceil);
+                }
                 BOOST_LOG(info) << "WebRTC ["sv << cfg_.session_id << "]: live bitrate set to "sv << actual << " Kbps"sv;
               }
               send_control_json({
@@ -927,12 +940,14 @@ namespace webrtc {
           } else if (type == "set_abr") {
             const bool enabled = json_bool_or(msg, "enabled", false);
             enable_abr_.store(enabled, std::memory_order_release);
-            if (auto ss = lock_stream_session()) {
+            if (!enabled) {
+              abr::disable(cfg_.client_key);
+            } else if (auto ss = lock_stream_session()) {
               const int cur = stream::session::current_total_bitrate_kbps(*ss);
               const int ceil_kbps = std::max(cur, configured_total_bitrate_kbps_.load(std::memory_order_relaxed));
               const int host_cap = config::host_max_bitrate_kbps();
               const int effective_ceil = (host_cap > 0) ? std::min(ceil_kbps, host_cap) : ceil_kbps;
-              abr_session_.configure(enabled, std::min(2000, effective_ceil), effective_ceil, cur, cfg_.app_name);
+              configure_native_abr(true, cur, effective_ceil);
             }
             BOOST_LOG(info) << "WebRTC ["sv << cfg_.session_id << "]: live ABR="sv << (enabled ? "on"sv : "off"sv);
             send_control_json({
@@ -965,13 +980,7 @@ namespace webrtc {
             }
             const auto stats = parse_control_stats_object(msg);
             const auto now = std::chrono::steady_clock::now();
-            int remb_cap_kbps = 0;
-            int last_remb_kbps = 0;
-            {
-              std::lock_guard lg {remb_mutex_};
-              remb_cap_kbps = remb_controller_.fresh_cap_kbps(now);
-              last_remb_kbps = remb_controller_.last_remb_kbps();
-            }
+            const int last_remb_kbps = last_remb_kbps_.load(std::memory_order_relaxed);
             if (last_stats_log_ == std::chrono::steady_clock::time_point {} || (now - last_stats_log_) >= 5s) {
               last_stats_log_ = now;
               BOOST_LOG(info) << "WebRTC stats ["sv << cfg_.session_id << "]: fps="sv << stats.fps
@@ -985,17 +994,15 @@ namespace webrtc {
             }
             if (enable_abr_.load(std::memory_order_acquire)) {
               const int cur_bitrate = stream::session::current_total_bitrate_kbps(*ss);
-              const int configured_total = configured_total_bitrate_kbps_.load(std::memory_order_relaxed);
-              const int host_cap = config::host_max_bitrate_kbps();
-              const int max_bitrate = std::max(kMinBitrateKbps, (host_cap > 0) ? std::min(configured_total, host_cap) : configured_total);
-              const auto decision = abr_session_.on_feedback(
-                stats.loss_pct,
-                stats.rtt_ms,
-                stats.fps,
-                cur_bitrate,
-                max_bitrate,
-                remb_cap_kbps,
-                now
+              const auto decision = abr::process_feedback(
+                cfg_.client_key,
+                abr::network_feedback_t {
+                  .packet_loss = stats.loss_pct,
+                  .rtt_ms = stats.rtt_ms,
+                  .decode_fps = stats.fps,
+                  .dropped_frames = stats.frames_dropped,
+                  .current_bitrate_kbps = cur_bitrate,
+                }
               );
               if (decision.new_bitrate_kbps > 0) {
                 BOOST_LOG(info) << "WebRTC ABR ["sv << cfg_.session_id << "] ("sv << decision.reason
@@ -1358,7 +1365,6 @@ namespace webrtc {
             try {
               if (video_track_ && video_track_->isOpen()) {
                 video_track_->send(*pkt);
-                total_video_wire_bytes_sent_.fetch_add(wire_bytes, std::memory_order_relaxed);
                 ++sr_packet_count_;
                 sr_octet_count_ += static_cast<std::uint32_t>(wire_bytes > 12 ? wire_bytes - 12 : 0);
                 sent_any = true;
@@ -1489,71 +1495,9 @@ namespace webrtc {
         if (closed_.load(std::memory_order_acquire) || !video_open_.load(std::memory_order_acquire)) {
           return;
         }
-
-        auto ss = lock_stream_session();
-        if (!ss) {
-          return;
-        }
-
-        const auto now = std::chrono::steady_clock::now();
-        const int cur_bitrate = stream::session::current_total_bitrate_kbps(*ss);
-        const int configured_total = configured_total_bitrate_kbps_.load(std::memory_order_relaxed);
-        const int host_cap = config::host_max_bitrate_kbps();
-        const int host_max = (host_cap > 0) ?
-                               std::min(configured_total, host_cap) :
-                               configured_total;
-        const int max_bitrate = std::max(kMinBitrateKbps, std::max(host_max, cur_bitrate));
-        const int min_bitrate = std::min(2000, max_bitrate);
-
-        remb_decision_t decision {};
-        {
-          std::lock_guard lg {remb_mutex_};
-          const std::uint64_t total_bytes = total_video_wire_bytes_sent_.load(std::memory_order_relaxed);
-          double recent_send_kbps = 0.0;
-          if (last_send_rate_sample_time_ != std::chrono::steady_clock::time_point {}) {
-            const auto dt_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - last_send_rate_sample_time_).count();
-            if (dt_ms >= 200) {
-              const std::uint64_t delta_bytes = (total_bytes >= last_send_rate_sample_bytes_) ?
-                                                  (total_bytes - last_send_rate_sample_bytes_) :
-                                                  0;
-              recent_send_kbps = (static_cast<double>(delta_bytes) * 8.0) / static_cast<double>(dt_ms);
-              last_send_rate_kbps_ = recent_send_kbps;
-              last_send_rate_sample_time_ = now;
-              last_send_rate_sample_bytes_ = total_bytes;
-            } else {
-              recent_send_kbps = last_send_rate_kbps_;
-            }
-          } else {
-            last_send_rate_sample_time_ = now;
-            last_send_rate_sample_bytes_ = total_bytes;
-          }
-
-          decision = remb_controller_.on_remb(
-            remb_bps,
-            cur_bitrate,
-            min_bitrate,
-            max_bitrate,
-            recent_send_kbps,
-            now
-          );
-        }
-
-        if (!enable_abr_.load(std::memory_order_acquire)) {
-          return;
-        }
-
-        if (decision.new_bitrate_kbps > 0) {
-          BOOST_LOG(info) << "WebRTC REMB ["sv << cfg_.session_id << "]: est="sv << decision.smoothed_remb_kbps
-                          << "Kbps -> bitrate "sv << decision.new_bitrate_kbps << "Kbps"sv;
-          stream::session::set_session_bitrate(*ss, decision.new_bitrate_kbps, false);
-          abr_session_.note_automatic_bitrate(decision.new_bitrate_kbps, now);
-          send_control_json({
-            {"type", "bitrate"},
-            {"ok", true},
-            {"bitrateKbps", decision.new_bitrate_kbps},
-            {"reason", "remb"},
-            {"rembKbps", decision.smoothed_remb_kbps},
-          });
+        if (remb_bps > 0) {
+          const auto kbps = static_cast<int>(std::clamp<std::uint64_t>(remb_bps / 1000ULL, 1ULL, 500000ULL));
+          last_remb_kbps_.store(kbps, std::memory_order_relaxed);
         }
       }
 
@@ -1565,12 +1509,7 @@ namespace webrtc {
       std::mutex gate_mutex_;
       frame_gate_t frame_gate_;
 
-      std::mutex remb_mutex_;
-      remb_controller_t remb_controller_;
-      std::atomic<std::uint64_t> total_video_wire_bytes_sent_ {0};
-      std::chrono::steady_clock::time_point last_send_rate_sample_time_ {};
-      std::uint64_t last_send_rate_sample_bytes_ = 0;
-      double last_send_rate_kbps_ = 0.0;
+      std::atomic<int> last_remb_kbps_ {0};
 
       std::mutex resize_mutex_;
       std::condition_variable resize_cv_;
@@ -1613,7 +1552,6 @@ namespace webrtc {
       std::chrono::steady_clock::time_point last_stats_log_ {};
 
       std::atomic<bool> enable_abr_ {false};
-      abr_session_t abr_session_;
       std::atomic<std::uint64_t> disconnect_gen_ {0};
 
       std::uint16_t audio_seq_ {static_cast<std::uint16_t>(random_u32() & 0xFFFFu)};
@@ -1955,7 +1893,7 @@ namespace webrtc {
 
     webrtc_session_sink_t::init_t sink_cfg {};
     sink_cfg.session_id = session_id;
-    // Key ABR state per peer session so rapid reconnects sharing a persistent clientId never race ~abr_session_t cleanup.
+    // Key ABR state per peer session so rapid reconnects sharing a persistent clientId never race abr::cleanup.
     sink_cfg.client_key = "webrtc-" + session_id;
     sink_cfg.app_name = resolved_app_name;
     sink_cfg.launch_session_id = launch_session_id;

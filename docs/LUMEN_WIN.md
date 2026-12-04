@@ -17,7 +17,7 @@ Mac 仓（`../lumen`）是跨平台共用代码的**唯一源头**。所有共�
   - 多语言 `play` 节点：`src_assets/common/play/src/locale/{en,zh}.json` 中的 `play.*`（自动保留 Win 独有 `navbar` 键）。
 - **本仓独立维护的 Win 专属层（同步脚本硬保护，不会覆盖）**：
   - `/play` 薄壳与认证保护：`src_assets/common/play/src/{main.js,PlayNavbar.vue,play_base.css,play_i18n.js,play_session_guard.js}`、`tests/web/test_play_shell.mjs`；
-  - Win 后端适配与托管钩子：`src/lumen_ext/*`、`cmake/lumen_ext/*`、`src/confighttp/{webrtc,web_files,play}.{h,cpp}`、`src/webrtc/{webrtc_host,webrtc_abr,clipboard_wire,webrtc_transport}.{h,cpp}`。
+  - Win 后端适配与托管钩子：`src/lumen_ext/*`、`cmake/lumen_ext/*`、`src/confighttp/{webrtc,web_files,play}.{h,cpp}`、`src/webrtc/{webrtc_host,clipboard_wire,webrtc_transport}.{h,cpp}`。
 
 校验同步状态（在 Mac 仓运行）：
 
