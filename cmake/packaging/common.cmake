@@ -44,6 +44,10 @@ include(${CMAKE_MODULE_PATH}/packaging/assets.cmake)
 # install built vite assets
 install(DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/assets/web"
         DESTINATION "${SUNSHINE_ASSETS_DIR}")
+if(BUILD_PLAY_UI)
+    install(DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/assets/play"
+            DESTINATION "${SUNSHINE_ASSETS_DIR}")
+endif()
 
 # install sunshine control panel (Tauri GUI) — from pre-built download
 if(WIN32)
