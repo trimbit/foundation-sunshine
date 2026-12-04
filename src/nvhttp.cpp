@@ -43,6 +43,7 @@
 #include "ai/proxy.h"
 #include "build_info.h"
 #include "client_fingerprint.h"
+#include "webrtc/webrtc_host.h"
 #include "client_interface.h"
 #include "config.h"
 #include "confighttp.h"
@@ -752,7 +753,9 @@ namespace nvhttp {
                          << ", rule_source=" << fingerprint_match.source << ']';
     }
 
-    if (rtsp_stream::session_count() == 0) {
+    if (rtsp_stream::session_count() == 0 &&
+        !stream::session::has_active_video_sessions() &&
+        !webrtc::has_pending_host_sessions()) {
       // We want to prepare display only if there are no active sessions at
       // the moment. This should to be done before probing encoders as it could
       // change display device's state.
@@ -928,8 +931,9 @@ namespace nvhttp {
     // A session whose ticket is published but whose RTSP handshake is not done yet (or whose launch is still being
     // prepared) is not in session_count() yet, but it owns the display: preparing it again here destroys the virtual display
     // that client is about to capture (a second client's resume did exactly that on 2026-11-12 15:10).
-    const bool session_starting { rtsp_stream::session_starting_or_active() && rtsp_stream::session_count() == 0 };
-    const bool no_active_sessions { rtsp_stream::session_count() == 0 && !session_starting };
+    const bool has_active_session { rtsp_stream::session_count() > 0 || stream::session::has_active_video_sessions() };
+    const bool session_starting { !has_active_session && rtsp_stream::session_starting_or_active() };
+    const bool no_active_sessions { !has_active_session && !session_starting };
     if (session_starting) {
       BOOST_LOG(info) << "Resume while another session is starting: keeping its display and encoder setup"sv;
     }

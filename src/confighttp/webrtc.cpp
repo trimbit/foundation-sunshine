@@ -1,0 +1,305 @@
+/**
+ * @file src/confighttp/webrtc.cpp
+ * @brief HTTPS signaling endpoints for browser WebRTC streaming (/api/webrtc endpoints).
+ */
+#include "webrtc.h"
+
+#include "auth.h"
+#include "common.h"
+#include "src/config.h"
+#include "src/globals.h"
+#include "src/logging.h"
+#include "src/network.h"
+#include "src/platform/common.h"
+#include "src/stream.h"
+#include "src/video.h"
+#include "src/webrtc/clipboard_wire.h"
+#include "src/webrtc/webrtc_host.h"
+#include "src/webrtc/webrtc_transport.h"
+
+#include <atomic>
+#include <nlohmann/json.hpp>
+#include <sstream>
+#include <string>
+#include <vector>
+
+using namespace std::literals;
+
+namespace confighttp::webrtc {
+  namespace {
+
+    std::vector<std::string>
+    host_display_names() {
+#ifdef _WIN32
+      return platf::display_names(platf::mem_type_e::dxgi);
+#elif defined(__linux__)
+      for (auto mem_type : { platf::mem_type_e::vaapi, platf::mem_type_e::cuda, platf::mem_type_e::system }) {
+        auto names = platf::display_names(mem_type);
+        if (!names.empty()) {
+          return names;
+        }
+      }
+      return {};
+#elif defined(__APPLE__)
+      return platf::display_names(platf::mem_type_e::videotoolbox);
+#else
+      return platf::display_names(platf::mem_type_e::system);
+#endif
+    }
+
+    int
+    json_int_or(const nlohmann::json &obj, const char *key, int fallback) {
+      const auto it = obj.find(key);
+      if (it == obj.end() || !it->is_number()) {
+        return fallback;
+      }
+      if (it->is_number_integer()) {
+        return static_cast<int>(it->get<std::int64_t>());
+      }
+      return static_cast<int>(it->get<double>());
+    }
+
+    double
+    json_double_or(const nlohmann::json &obj, const char *key, double fallback) {
+      const auto it = obj.find(key);
+      if (it == obj.end() || !it->is_number()) {
+        return fallback;
+      }
+      return it->get<double>();
+    }
+
+    bool
+    json_bool_or(const nlohmann::json &obj, const char *key, bool fallback) {
+      const auto it = obj.find(key);
+      if (it == obj.end() || !it->is_boolean()) {
+        return fallback;
+      }
+      return it->get<bool>();
+    }
+
+    std::string
+    json_string_or(const nlohmann::json &obj, const char *key, std::string fallback = {}) {
+      const auto it = obj.find(key);
+      if (it == obj.end() || !it->is_string()) {
+        return fallback;
+      }
+      return it->get<std::string>();
+    }
+
+    void
+    write_json_reply(resp_https_t response, web::StatusCode status, const nlohmann::json &body) {
+      web::CaseInsensitiveMultimap headers;
+      headers.emplace("Content-Type", "application/json");
+      headers.emplace("Cache-Control", "no-store");
+      response->write(status, body.dump(), headers);
+    }
+
+    void
+    getWebRtcConfig(resp_https_t response, req_https_t request) {
+      if (!authenticate(response, request)) return;
+      print_req(request);
+
+      nlohmann::json apps_json = nlohmann::json::array();
+      const auto apps = ::webrtc::list_apps();
+      for (std::size_t i = 0; i < apps.size(); ++i) {
+        apps_json.push_back({
+          { "name", apps[i].name },
+          { "index", static_cast<int>(i) },
+          { "id", apps[i].id },
+        });
+      }
+
+      nlohmann::json codecs_json = nlohmann::json::array();
+      if (video::active_hevc_mode != 1) {
+        codecs_json.push_back("hevc");
+      }
+      codecs_json.push_back("h264");
+
+      nlohmann::json displays_json = nlohmann::json::array();
+      const auto display_names = host_display_names();
+      for (std::size_t i = 0; i < display_names.size(); ++i) {
+        displays_json.push_back({
+          { "index", static_cast<int>(i) },
+          { "name", display_names[i] },
+        });
+      }
+
+      nlohmann::json ice_servers_json = nlohmann::json::array();
+      bool has_turn_relay = false;
+      for (const auto &entry : ::webrtc::configured_ice_servers()) {
+        nlohmann::json item {
+          { "urls", entry.url },
+        };
+        if (entry.is_turn) {
+          has_turn_relay = true;
+          if (!entry.username.empty()) {
+            item["username"] = entry.username;
+          }
+          if (!entry.credential.empty()) {
+            item["credential"] = entry.credential;
+          }
+        }
+        ice_servers_json.push_back(std::move(item));
+      }
+
+      const auto active_sessions = static_cast<int>(stream::session::get_all_sessions_info().size());
+
+      nlohmann::json out {
+        { "status", true },
+#ifdef SUNSHINE_PLATFORM
+        { "platform", SUNSHINE_PLATFORM },
+#else
+        { "platform", "unknown" },
+#endif
+        { "apps", std::move(apps_json) },
+        { "codecs", std::move(codecs_json) },
+        { "displays", std::move(displays_json) },
+        { "hostCursor", std::atomic_ref<bool>(display_cursor).load(std::memory_order_relaxed) },
+        { "activeSessions", active_sessions },
+        { "micEnabled", config::audio.stream_mic },
+        { "clipboardEnabled", ::webrtc::clipboard_wire::available() },
+        { "defaultPacketsize", ::webrtc::kDefaultPacketsize },
+        { "iceServers", std::move(ice_servers_json) },
+        { "hasTurnRelay", has_turn_relay },
+      };
+
+      write_json_reply(std::move(response), web::StatusCode::ok, out);
+    }
+
+    void
+    postWebRtcOffer(resp_https_t response, req_https_t request) {
+      if (!check_content_type(response, request, "application/json")) return;
+      if (!authenticate(response, request)) return;
+      print_req(request);
+
+      std::stringstream ss;
+      ss << request->content.rdbuf();
+      const auto body = nlohmann::json::parse(ss.str(), nullptr, false);
+      if (body.is_discarded() || !body.is_object()) {
+        write_json_reply(std::move(response), web::StatusCode::bad_request, {
+          { "status", false },
+          { "error", "Invalid JSON body" },
+        });
+        return;
+      }
+
+      ::webrtc::offer_request_t req;
+      req.sdp = json_string_or(body, "sdp");
+      req.type = json_string_or(body, "type", "offer");
+      req.width = json_int_or(body, "width", 1920);
+      req.height = json_int_or(body, "height", 1080);
+      req.fps = json_int_or(body, "fps", 60);
+      int bitrate_kbps = json_int_or(body, "bitrateKbps", 0);
+      if (bitrate_kbps <= 0) {
+        bitrate_kbps = json_int_or(body, "bitrateMbps", 20) * 1000;
+      }
+      req.bitrate_kbps = bitrate_kbps;
+      req.scale = json_double_or(body, "scale", 1.0);
+      req.codec = json_string_or(body, "codec", "auto");
+      req.appid = json_int_or(body, "appid", 0);
+      req.enable_mic = json_bool_or(body, "enableMic", false);
+      req.enable_clipboard = json_bool_or(body, "enableClipboard", true);
+      req.host_audio = json_bool_or(body, "hostAudio", false);
+      req.audio_bitrate_kbps = json_int_or(body, "audioBitrateKbps", 64);
+      req.audio_packet_duration_ms = json_int_or(body, "audioPacketDurationMs", 20);
+      req.audio_vbr = json_bool_or(body, "audioVbr", true);
+      req.audio_silence_suppression = json_bool_or(body, "audioSilenceSuppression", true);
+      req.full_range = json_bool_or(body, "fullRange", false);
+      req.enable_abr = json_bool_or(body, "enableAbr", false);
+      req.force_relay = json_bool_or(body, "forceRelay", false);
+      req.packetsize = json_int_or(body, "packetsize", 0);
+      req.client_id = json_string_or(body, "clientId");
+      if (const auto use_vdd_it = body.find("useVdd"); use_vdd_it != body.end() && use_vdd_it->is_number_integer()) {
+        req.use_vdd = use_vdd_it->get<std::int64_t>() != 0;
+      } else {
+        req.use_vdd = json_bool_or(body, "useVdd", false);
+      }
+      req.custom_screen_mode = ::webrtc::normalize_custom_screen_mode(json_int_or(body, "customScreenMode", -1));
+      req.remote_address = net::addr_to_normalized_string(request->remote_endpoint().address());
+      req.local_address = net::addr_to_normalized_string(request->local_endpoint().address());
+
+      const auto result = ::webrtc::create_session(req);
+      if (!result.ok) {
+        const auto status = result.status_code == 400 ? web::StatusCode::bad_request :
+                            result.status_code == 503 ? web::StatusCode::service_unavailable :
+                                                        web::StatusCode::internal_server_error;
+        write_json_reply(std::move(response), status, {
+          { "status", false },
+          { "error", result.error.empty() ? "WebRTC session failed" : result.error },
+        });
+        return;
+      }
+
+      nlohmann::json out {
+        { "status", true },
+        { "sessionId", result.session_id },
+        { "sdp", result.sdp },
+        { "type", result.type },
+        { "negotiated", {
+          { "codec", result.negotiated.codec },
+          { "width", result.negotiated.width },
+          { "height", result.negotiated.height },
+          { "fps", result.negotiated.fps },
+          { "scale", result.negotiated.scale },
+          { "packetsize", result.negotiated.packetsize },
+          { "remb", result.negotiated.remb },
+          { "forceRelay", result.negotiated.force_relay },
+          { "audioBitrateKbps", result.negotiated.audio_bitrate_kbps },
+          { "audioPacketDurationMs", result.negotiated.audio_packet_duration_ms },
+          { "audioVbr", result.negotiated.audio_vbr },
+          { "audioSilenceSuppression", result.negotiated.audio_silence_suppression },
+          { "useVdd", result.negotiated.use_vdd },
+          { "customScreenMode", result.negotiated.custom_screen_mode },
+        } },
+      };
+      write_json_reply(std::move(response), web::StatusCode::ok, out);
+    }
+
+    void
+    postWebRtcStop(resp_https_t response, req_https_t request) {
+      if (!check_content_type(response, request, "application/json")) return;
+      if (!authenticate(response, request)) return;
+      print_req(request);
+
+      std::stringstream ss;
+      ss << request->content.rdbuf();
+      const auto body = nlohmann::json::parse(ss.str(), nullptr, false);
+      if (body.is_discarded() || !body.is_object()) {
+        write_json_reply(std::move(response), web::StatusCode::bad_request, {
+          { "status", false },
+          { "error", "Invalid JSON body" },
+        });
+        return;
+      }
+
+      const auto session_id = json_string_or(body, "sessionId");
+      if (session_id.empty()) {
+        write_json_reply(std::move(response), web::StatusCode::bad_request, {
+          { "status", false },
+          { "error", "Missing sessionId" },
+        });
+        return;
+      }
+
+      const bool stopped = ::webrtc::stop_session(session_id);
+      write_json_reply(std::move(response), web::StatusCode::ok, {
+        { "status", true },
+        { "stopped", stopped },
+      });
+    }
+
+  }  // namespace
+
+  void
+  register_routes(https_server_t &server) {
+    server.resource["^/api/webrtc/config$"]["GET"] = getWebRtcConfig;
+    server.resource["^/api/webrtc/offer$"]["POST"] = postWebRtcOffer;
+    server.resource["^/api/webrtc/stop$"]["POST"] = postWebRtcStop;
+  }
+
+  void
+  shutdown() {
+    ::webrtc::terminate_sessions();
+  }
+
+}  // namespace confighttp::webrtc

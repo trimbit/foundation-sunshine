@@ -69,3 +69,6 @@ elseif(UNIX)  # Linux
     option(SUNSHINE_ENABLE_X11
             "Enable X11 grab if available." ON)
 endif()
+
+option(SUNSHINE_ENABLE_WEBRTC
+        "Enable native WebRTC streaming backend." ON)

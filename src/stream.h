@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -27,6 +28,14 @@ namespace rtsp_stream {
 
 namespace video_fec {
   class controller_t;
+}
+
+namespace input {
+  struct input_t;
+}
+
+namespace webrtc {
+  class session_sink_t;
 }
 
 namespace stream {
@@ -221,5 +230,33 @@ namespace stream {
      */
     std::vector<session_info_t>
     get_all_sessions_info();
+
+    void
+    attach_webrtc(session_t &session, std::shared_ptr<webrtc::session_sink_t> sink);
+
+    void
+    request_idr(session_t &session);
+
+    std::shared_ptr<input::input_t>
+    get_input(const session_t &session);
+
+    std::string
+    client_key(const session_t &session);
+
+    int
+    current_total_bitrate_kbps(const session_t &session);
+
+    bool
+    set_session_bitrate(session_t &session, int bitrate_kbps, bool notify_client = false);
+
+    bool
+    resize_session(session_t &session, int &width_io, int &height_io, double &scale_io);
+
+    bool
+    enqueue_webrtc_mic_packet(
+      std::uint32_t session_id,
+      std::vector<std::uint8_t> opus_data,
+      std::uint16_t sequence_number,
+      std::optional<std::uint32_t> timestamp_ms = std::nullopt);
   }  // namespace session
 }  // namespace stream
