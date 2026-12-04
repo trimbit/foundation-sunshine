@@ -1,0 +1,50 @@
+[
+  {
+    "pattern": "^/play/?$",
+    "method": "GET"
+  },
+  {
+    "pattern": "^/play/assets\\/.+$",
+    "method": "GET"
+  },
+  {
+    "pattern": "^/api/webrtc/config$",
+    "method": "GET"
+  },
+  {
+    "pattern": "^/api/webrtc/offer$",
+    "method": "POST"
+  },
+  {
+    "pattern": "^/api/webrtc/stop$",
+    "method": "POST"
+  },
+  {
+    "pattern": "^/api/files/config$",
+    "method": "POST"
+  },
+  {
+    "pattern": "^/api/files/list$",
+    "method": "GET"
+  },
+  {
+    "pattern": "^/api/files/download$",
+    "method": "GET"
+  },
+  {
+    "pattern": "^/api/files/upload/init$",
+    "method": "POST"
+  },
+  {
+    "pattern": "^/api/files/upload/chunk$",
+    "method": "POST"
+  },
+  {
+    "pattern": "^/api/files/upload/finish$",
+    "method": "POST"
+  },
+  {
+    "pattern": "^/api/files/upload/abort$",
+    "method": "POST"
+  }
+]
