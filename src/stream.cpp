@@ -101,6 +101,9 @@ extern "C" {
 #include "telemetry/hooks.h"
 #include "telemetry/telemetry.h"
 #include "text_context/bridge.h"
+#include "lumen_ext/stream_types.h"
+#include "webrtc/webrtc_host.h"
+#include "webrtc/webrtc_transport.h"
 #ifdef _WIN32
   #include "platform/windows/display_device/windows_utils.h"
 #endif
@@ -639,6 +642,7 @@ namespace stream {
     boost::mutex mic_session_mutex;
     boost::atomic<std::uint32_t> mic_session_count { 0 };
     boost::atomic<bool> mic_playout_reset_pending { false };
+    lumen_ext::webrtc_mic_queue_t webrtc_mic;
   };
 
   struct session_t: std::enable_shared_from_this<session_t> {
@@ -658,6 +662,9 @@ namespace stream {
     std::atomic<bool> first_video_packet_logged { false };
 
     safe::shared_t<broadcast_ctx_t>::ptr_t broadcast_ref;
+
+    std::shared_ptr<webrtc::session_sink_t> webrtc;
+    double virtual_display_scale { 1.0 };
 
     boost::asio::ip::address localAddress;
     std::optional<boost::asio::ip::address> refresh_rtsp_peer;  // Set at session start when endpoint refresh is negotiated.
@@ -799,6 +806,8 @@ namespace stream {
     // the frame rate, and config.monitor.framerate is a plain int that the send thread must not read meanwhile.
     std::atomic<std::int64_t> video_frame_interval_ns { 0 };
   };
+
+  #include "lumen_ext/stream_bridge_helpers.inl"
 
   static void
   log_endpoint_refresh_summary(const session_t &session, std::string_view type,
@@ -1040,6 +1049,7 @@ namespace stream {
    */
   bool
   disable_mic_socket(broadcast_ctx_t &ctx) {
+    ctx.webrtc_mic.clear();
     boost::lock_guard<boost::mutex> session_lock(ctx.mic_session_mutex);
     ctx.mic_sessions.clear();
     ctx.mic_session_count.store(0, boost::memory_order_release);
@@ -1058,6 +1068,7 @@ namespace stream {
    */
   bool
   release_mic_session(broadcast_ctx_t &ctx, std::uint32_t session_id) {
+    ctx.webrtc_mic.erase_session(session_id);
     boost::lock_guard<boost::mutex> session_lock(ctx.mic_session_mutex);
     if (ctx.mic_sessions.erase(session_id) == 0) {
       return false;
@@ -1135,6 +1146,7 @@ namespace stream {
   static int
   request_total_bitrate(session_t &session, int bitrate_kbps) {
     const auto total = session.config.monitor.bitrate_budget->request(bitrate_kbps);
+    if (session.webrtc) session.webrtc->on_bitrate_updated(session.config.monitor.bitrate_budget->applied().encoder_kbps);
     if (total < bitrate_kbps) {
       BOOST_LOG(info) << "Holding dynamic bitrate for client " << logging::quoted_name(session.client_name)
                       << " from " << bitrate_kbps << " Kbps to host maximum " << total << " Kbps";
@@ -2626,6 +2638,7 @@ namespace stream {
     auto next_host_session_poll = std::chrono::steady_clock::time_point {};
     while (!shutdown_event->peek() && !broadcast_shutdown_event->peek()) {
       bool has_session_awaiting_peer = false;
+      bool has_desktop_webrtc_session = false;
       bool has_ds5_haptics_session = false;
 
       {
@@ -2641,7 +2654,7 @@ namespace stream {
 
           auto session = *pos;
 
-          if (now > session->pingTimeout) {
+          if (!session->webrtc && now > session->pingTimeout) {
             auto address = session->control.peer ? platf::from_sockaddr((sockaddr *) &session->control.peer->address.address) : session->control.expected_peer_address;
             BOOST_LOG(info) << address << ": Ping Timeout"sv;
             session::stop(*session, session::stop_reason_e::control_timeout);
@@ -2670,7 +2683,10 @@ namespace stream {
           // Remember if we have a session that's waiting for a peer to connect to the
           // control stream. This ensures the clients are properly notified even when
           // the app terminates before they finish connecting.
-          if (!session->control.peer) {
+          if (session->webrtc && session->app_id == 0) {
+            has_desktop_webrtc_session = true;
+          }
+          else if (!session->control.peer) {
             has_session_awaiting_peer = true;
           }
           else {
@@ -2803,10 +2819,13 @@ namespace stream {
           clipboard_bridge::bridge_t::instance().drain_outbound(msgs);
           for (auto &msg : msgs) {
             for (auto *s : *server->_sessions) {
-              if (!s->control.peer) {
+              if (!s->webrtc && !s->control.peer) {
                 continue;
               }
               if (msg.target != clipboard_bridge::kBroadcast && s->launch_session_id != msg.target) {
+                continue;
+              }
+              if (lumen_webrtc_send_clipboard(s, msg.bytes)) {
                 continue;
               }
               if (send_clipboard(s, msg.bytes) == 0) {
@@ -2836,7 +2855,7 @@ namespace stream {
       }
 
       // Don't break until any pending sessions either expire or connect
-      if (proc::proc.running() == 0 && !has_session_awaiting_peer) {
+      if (proc::proc.running() == 0 && !has_session_awaiting_peer && !has_desktop_webrtc_session) {
         BOOST_LOG(info) << "Process terminated"sv;
         break;
       }
@@ -3380,6 +3399,8 @@ namespace stream {
           }
         }
 
+        lumen_webrtc_drain_mic_packets(ctx, registered_sources, mixer_sources, mixer, stats);
+
         if (auto mixed = mixer.mix_next_frame()) {
           const auto write_result = audio::write_mic_pcm(mixed->data(), mixed->size());
           if (write_result == 0) {
@@ -3848,6 +3869,10 @@ namespace stream {
         }
       }
 
+      if (lumen_webrtc_send_video(*session, payload, packet, [&](std::uint64_t n) { note_measured_send(session.get(), n); })) {
+        continue;
+      }
+
       const bool prefix_only = prefix && payload.size() == prefix->bytes;
       const auto encoded_bytes = prefix ? prefix->frame_bytes : payload.size();
       const std::size_t already_sent = prefix && !prefix_only && prefix->sent ? prefix->bytes : 0;
@@ -4272,6 +4297,9 @@ namespace stream {
         continue;
       }
       session->last_audio_activity_ms.store(steady_now_ms(), std::memory_order_relaxed);
+      if (lumen_webrtc_send_audio(*session, packet_data)) {
+        continue;
+      }
       auto endpoint_refresh = session->audio.endpoint_refresh.load(std::memory_order_acquire);
       if (endpoint_refresh) {
         auto port = endpoint_refresh->port();
@@ -4663,6 +4691,10 @@ namespace stream {
     while_starting_do_nothing(session->lifecycle);
 
     auto ref = broadcast_shared.ref();
+    if (session->webrtc) {
+      lumen_webrtc_video_capture(session);
+      return;
+    }
 #ifdef _WIN32
     if (!session->video.direct_usb) {
 #endif
@@ -4716,6 +4748,10 @@ namespace stream {
     while_starting_do_nothing(session->lifecycle);
 
     auto ref = broadcast_shared.ref();
+    if (session->webrtc) {
+      lumen_webrtc_audio_capture(session);
+      return;
+    }
     auto error = recv_ping(session, ref, socket_e::audio, session->audio.ping_payload, session->audio.peer, config::stream.ping_timeout);
     if (error < 0) {
       return;
@@ -4826,7 +4862,8 @@ namespace stream {
           [require_no_video_session]() {
             return !require_no_video_session ||
                    (video_session_count() == 0 &&
-                     rtsp_stream::pending_session_count() == 0);
+                     rtsp_stream::pending_session_count() == 0 &&
+                     !webrtc::has_pending_host_sessions());
           },
           [](bool termination_started) {
             if (!termination_started) {
@@ -4835,6 +4872,8 @@ namespace stream {
               global_cancel_state.exchange(cancel_idle, boost::memory_order_acq_rel);
               return;
             }
+
+            lumen_webrtc_terminate_sessions_nothrow();
 
             try {
               // Consume the merged intent: an explicit /cancel that arrived
@@ -4888,6 +4927,7 @@ namespace stream {
 #ifdef _WIN32
       if (session.video.direct_usb) session.video.direct_usb->close();
 #endif
+      if (auto sink = session.webrtc) sink->close();
       session.shutdown_event->raise(true);
     }
 
@@ -5537,6 +5577,7 @@ namespace stream {
         const auto was = budget->total();
         const auto now = budget->set_maximum(cap);
         if (now == was) continue;
+        if (session_p->webrtc) session_p->webrtc->on_bitrate_updated(budget->applied().encoder_kbps);
         perf::update_session_bitrate(session_p->launch_session_id, now);
         BOOST_LOG(info) << "Host bitrate ceiling " << (cap > 0 ? std::to_string(cap) + " Kbps" : std::string { "none" })
                         << ": session of client " << logging::quoted_name(session_p->client_name) << " " << was << " -> " << now << " Kbps (including FEC)";
@@ -5714,5 +5755,7 @@ namespace stream {
 
       return sessions_info;
     }
+
+    #include "lumen_ext/stream_bridge.inl"
   }  // namespace session
 }  // namespace stream
