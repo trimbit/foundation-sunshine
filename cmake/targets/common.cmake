@@ -153,6 +153,7 @@ else()
 endif()
 
 include(${CMAKE_MODULE_PATH}/targets/web_ui.cmake)
+include(${CMAKE_MODULE_PATH}/targets/play_ui.cmake)
 
 # docs
 if(BUILD_DOCS)
