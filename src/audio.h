@@ -69,6 +69,7 @@ namespace audio {
       HOST_AUDIO,  ///< Host audio
       CUSTOM_SURROUND_PARAMS,  ///< Custom surround parameters
       CONTINUOUS_AUDIO,  ///< Continuous audio
+      ENABLE_VBR,  ///< Variable bitrate encoding (WebRTC)
       MAX_FLAGS  ///< Maximum number of flags
     };
 
