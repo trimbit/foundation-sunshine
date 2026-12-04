@@ -1,0 +1,221 @@
+/* Shared UI design tokens and primitives for Lumen Web Play (/play)
+ * Neutral obsidian-glass base with customizable accent palette, panel opacity,
+ * and backdrop blur across all streaming toolbars, drawers, and floating panels.
+ */
+
+:root {
+  /* Surfaces (neutral obsidian glass, dynamically overridden by buildPlayThemeVars) */
+  --play-surface-drawer: rgba(18, 18, 22, 0.82);
+  --play-surface-panel: rgba(20, 20, 25, 0.76);
+  --play-surface-bar: rgba(18, 18, 22, 0.72);
+  --play-surface-bar-solid: rgba(18, 18, 22, 0.94);
+  --play-surface-modal: rgba(20, 20, 25, 0.88);
+  --play-surface-backdrop: rgba(6, 6, 10, 0.56);
+  --play-surface-subtle: rgba(255, 255, 255, 0.045);
+  --play-surface-control: rgba(255, 255, 255, 0.08);
+  --play-surface-control-hover: rgba(255, 255, 255, 0.15);
+  --play-surface-input: rgba(255, 255, 255, 0.07);
+
+  /* Borders */
+  --play-border: rgba(255, 255, 255, 0.11);
+  --play-border-strong: rgba(255, 255, 255, 0.16);
+  --play-border-subtle: rgba(255, 255, 255, 0.075);
+  --play-border-accent: rgba(124, 92, 255, 0.42);
+  --play-border-accent-strong: rgba(124, 92, 255, 0.82);
+
+  /* Radii */
+  --play-radius-drawer: 16px;
+  --play-radius-panel: 14px;
+  --play-radius-control: 8px;
+  --play-radius-sm: 6px;
+  --play-radius-pill: 999px;
+
+  /* Blur & Elevation */
+  --play-blur-drawer: blur(16px) saturate(155%);
+  --play-blur-panel: blur(14px) saturate(155%);
+  --play-blur-bar: blur(12px) saturate(155%);
+  --play-blur-subtle: blur(7px);
+  --play-shadow-drawer: 0 20px 50px rgba(0, 0, 0, 0.52), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  --play-shadow-panel: 0 16px 40px rgba(0, 0, 0, 0.48), inset 0 1px 0 rgba(255, 255, 255, 0.07);
+  --play-shadow-bar: 0 8px 24px rgba(0, 0, 0, 0.42), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+
+  /* Typography & Semantic Colors */
+  --play-text: #f4f4f6;
+  --play-text-secondary: #d4d4dc;
+  --play-text-muted: #9898a6;
+  --play-accent: #7c5cff;
+  --play-accent-hover: #8d71ff;
+  --play-accent-fg: #ffffff;
+  --play-accent-bg: rgba(124, 92, 255, 0.88);
+  --play-accent-soft: rgba(124, 92, 255, 0.2);
+  --play-accent-subtle: rgba(124, 92, 255, 0.11);
+  --play-accent-border: rgba(124, 92, 255, 0.58);
+  --play-accent-glow: rgba(124, 92, 255, 0.45);
+  --play-accent-text: #c2b3ff;
+  --play-danger-bg: rgba(220, 38, 38, 0.82);
+  --play-danger-hover: rgba(239, 68, 68, 0.94);
+  --play-danger-border: rgba(248, 113, 113, 0.65);
+  --play-danger-text: #fca5a5;
+
+  /* Unified z-index layering scale */
+  --play-z-drop: 1055;
+  --play-z-perf: 1058;
+  --play-z-guide: 1059;
+  --play-z-hud: 1060;
+  --play-z-fab: 1061;
+  --play-z-drawer: 1065;
+  --play-z-floating: 1066;
+  --play-z-palette: 1067;
+  --play-z-floating-high: 1068;
+  --play-z-reconnect: 1070;
+  --play-z-modal: 1072;
+
+  /* Unified right-drawer width scale */
+  --play-drawer-width-sm: min(340px, calc(100vw - 24px));
+  --play-drawer-width-md: min(376px, calc(100vw - 24px));
+  --play-drawer-width-lg: min(416px, calc(100vw - 24px));
+}
+
+html.play-streaming-active,
+body.play-streaming-active {
+  background-color: #000000 !important;
+  overscroll-behavior: none;
+}
+
+/* Harmonize range sliders inside Web Play drawers/panels with chosen accent */
+.play-shell-drawer input[type='range'],
+.play-shell-drawer .form-range,
+.cb-layer input[type='range'] {
+  accent-color: var(--play-accent);
+}
+
+.play-shell-drawer .form-range::-webkit-slider-thumb {
+  background-color: var(--play-accent);
+}
+
+.play-shell-drawer .form-range::-webkit-slider-runnable-track {
+  background-color: rgba(255, 255, 255, 0.16);
+}
+
+.play-shell-drawer .form-range::-moz-range-thumb {
+  background-color: var(--play-accent);
+}
+
+.play-shell-drawer .form-range::-moz-range-track {
+  background-color: rgba(255, 255, 255, 0.16);
+}
+
+/* Shared circular icon button used in drawer headers & toolbars */
+.play-ui-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border-radius: var(--play-radius-pill);
+  border: 1px solid transparent;
+  background: var(--play-surface-control);
+  color: var(--play-text);
+  cursor: pointer !important;
+  flex-shrink: 0;
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+
+@media (hover: hover) {
+  .play-ui-icon-btn:hover:not(.active):not(:disabled) {
+    background: var(--play-surface-control-hover);
+  }
+}
+
+.play-ui-icon-btn.active {
+  background: var(--play-accent-soft);
+  border-color: var(--play-accent-border);
+  color: var(--play-accent-text);
+}
+
+.play-ui-icon-btn:disabled {
+  opacity: 0.42;
+  cursor: not-allowed !important;
+}
+
+/* Shared pill/chip control used across drawers */
+.play-ui-chip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 4px 9px;
+  border-radius: var(--play-radius-control);
+  border: 1px solid var(--play-border-strong);
+  background: var(--play-surface-control);
+  color: var(--play-text);
+  font-size: 11px;
+  line-height: 1.25;
+  cursor: pointer !important;
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+
+@media (hover: hover) {
+  .play-ui-chip:hover:not(.active):not(:disabled) {
+    background: var(--play-surface-control-hover);
+  }
+}
+
+.play-ui-chip.active {
+  background: var(--play-accent-bg);
+  border-color: var(--play-accent-border);
+  color: var(--play-accent-fg);
+}
+
+.play-ui-chip-danger {
+  background: var(--play-danger-bg);
+  border-color: var(--play-danger-border);
+  color: #ffffff;
+}
+
+@media (hover: hover) {
+  .play-ui-chip-danger:hover:not(:disabled) {
+    background: var(--play-danger-hover);
+  }
+}
+
+.play-ui-chip:disabled {
+  opacity: 0.5;
+  cursor: not-allowed !important;
+}
+
+/* Subtle dark scrollbar shared across drawers and floating panels */
+.play-ui-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.22) transparent;
+}
+
+.play-ui-scroll::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.play-ui-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.play-ui-scroll::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.2);
+  border-radius: var(--play-radius-pill);
+}
+
+.play-ui-scroll::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.36);
+}
+
+/* Shared slide-fade transition for PlayDrawer */
+.play-drawer-slide-enter-active,
+.play-drawer-slide-leave-active {
+  transition: opacity 160ms ease, transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.play-drawer-slide-enter-from,
+.play-drawer-slide-leave-to {
+  opacity: 0;
+  transform: translateX(14px);
+}
