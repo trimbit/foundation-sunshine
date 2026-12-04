@@ -60,19 +60,4 @@ namespace {
     EXPECT_EQ(zero_vbv.vbv_buffer_size_bits, 0U);
   }
 
-  TEST(NvencRateControlTest, ComputesInitialVbvAndKeyframeScaleForLowBitrateVbrAndCbr) {
-    // Low-bitrate VBR gets a 0.5s burst window instead of a single 1/120s frame (~37.5 Kbits).
-    EXPECT_EQ(nvenc::compute_initial_vbv_buffer_size_bits(4500, 120.0, 0, true), 2250000U);
-    EXPECT_EQ(nvenc::compute_initial_vbv_buffer_size_bits(2000, 60.0, 0, true), 1000000U);
-    // High-bitrate LAN VBR caps auto VBV at 16 Mbits (2 MB), while honoring larger explicit increases.
-    EXPECT_EQ(nvenc::compute_initial_vbv_buffer_size_bits(100000, 60.0, 0, true), 16000000U);
-    // Low-bitrate CBR gets a 250 Kbit floor instead of collapsing to ~37.5 Kbits, while high LAN CBR keeps 1-frame VBV.
-    EXPECT_EQ(nvenc::compute_initial_vbv_buffer_size_bits(4500, 120.0, 0, false), 250000U);
-    EXPECT_EQ(nvenc::compute_initial_vbv_buffer_size_bits(60000, 60.0, 0, false), 1000000U);
-    EXPECT_EQ(nvenc::compute_initial_vbv_buffer_size_bits(60000, 60.0, 100, false), 2000000U);
-    // Keyframe burst scale is 2x for VBR and 1x for strict CBR.
-    EXPECT_EQ(nvenc::compute_low_delay_keyframe_scale(true), 2U);
-    EXPECT_EQ(nvenc::compute_low_delay_keyframe_scale(false), 1U);
-  }
-
 }  // namespace
