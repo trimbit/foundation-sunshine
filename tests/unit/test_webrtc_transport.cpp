@@ -368,6 +368,57 @@ TEST(WebRtcAbrTest, NoteAutomaticBitrateDoesNotLockCeilingForRecovery) {
   EXPECT_EQ(abr_sess.max_bitrate_kbps(), 4000);
 }
 
+TEST(WebRtcAbrTest, LowBitrateFivePercentProbeUpDoesNotDeadlock) {
+  webrtc::rtt_abr_state_t rtt_state {};
+  const auto t0 = std::chrono::steady_clock::now();
+  rtt_state.baseline_rtt_ms = 10.0;
+  rtt_state.last_adjust_time = t0;
+
+  // Regression: Foundation's base ABR suggests +5% (2000 -> 2100 Kbps, delta=100 < kMinStepKbps=250).
+  // It must lift to at least +250 Kbps instead of dropping as "stable" and deadlocking at 2000 Kbps.
+  const auto step1 = webrtc::evaluate_rtt_and_remb(
+    rtt_state,
+    10.0,
+    0.0,
+    2000,
+    2000,
+    5000,
+    3625,
+    2100,
+    "fallback: probe_up",
+    t0 + std::chrono::seconds(3));
+  EXPECT_EQ(step1.new_bitrate_kbps, 2250);
+  EXPECT_EQ(step1.reason, "fallback: probe_up");
+
+  // Regression: 3415 -> 3585 (+170 Kbps) must also advance rather than deadlocking at 3415 Kbps.
+  const auto step2 = webrtc::evaluate_rtt_and_remb(
+    rtt_state,
+    10.0,
+    0.0,
+    3415,
+    2000,
+    5000,
+    4749,
+    3585,
+    "fallback: probe_up",
+    t0 + std::chrono::seconds(6));
+  EXPECT_EQ(step2.new_bitrate_kbps, 3665);
+
+  // When remaining headroom to REMB ceiling is smaller than kMinStepKbps, still step cleanly to the ceiling.
+  const auto step_to_cap = webrtc::evaluate_rtt_and_remb(
+    rtt_state,
+    10.0,
+    0.0,
+    3500,
+    2000,
+    5000,
+    3625,
+    3675,
+    "fallback: probe_up",
+    t0 + std::chrono::seconds(9));
+  EXPECT_EQ(step_to_cap.new_bitrate_kbps, 3625);
+}
+
 TEST(WebRtcTransportTest, SanitizeClientIdAndNormalizeCustomScreenMode) {
   EXPECT_EQ(webrtc::sanitize_client_id("  550e8400-e29b-41d4-a716-446655440000  "),
             "550e8400-e29b-41d4-a716-446655440000");
