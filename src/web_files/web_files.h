@@ -8,11 +8,13 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <vector>
 
 #ifdef _WIN32
   #include <windows.h>
@@ -24,6 +26,7 @@ namespace web_files {
   inline constexpr std::uint64_t MAX_FILE_SIZE = 100ULL * 1024 * 1024;  // 100 MiB
   inline constexpr std::size_t DEFAULT_CHUNK_SIZE = 4 * 1024 * 1024;  // 4 MiB
   inline constexpr std::size_t MAX_CHUNK_SIZE = 8 * 1024 * 1024;  // 8 MiB
+  inline constexpr std::size_t DOWNLOAD_CHUNK_SIZE = 256 * 1024;  // 256 KiB
   inline constexpr std::size_t MAX_ACTIVE_UPLOADS = 4;
   inline constexpr std::chrono::minutes UPLOAD_SESSION_TTL { 10 };
   inline constexpr std::chrono::minutes UPLOAD_SESSION_MAX_LIFETIME { 30 };
@@ -63,6 +66,12 @@ namespace web_files {
     native_handle_t
     release_native_handle() noexcept;
   };
+
+  /**
+   * @brief Convert a UTF-8 string into a filesystem path (returns empty path on invalid UTF-8).
+   */
+  std::filesystem::path
+  path_from_utf8(std::string_view utf8);
 
   /**
    * @brief Build a safe RFC 5987 Content-Disposition attachment header value.
@@ -112,10 +121,30 @@ namespace web_files {
     transfer_service_t(const transfer_service_t &) = delete;
     transfer_service_t &operator=(const transfer_service_t &) = delete;
 
+    using extra_blocked_paths_provider_t = std::function<std::vector<std::filesystem::path>()>;
+
     const std::filesystem::path &
     root_dir() const noexcept {
       return root_dir_;
     }
+
+    /**
+     * @brief Set static extra sensitive paths (files or directories) to block in addition to built-in rules and appdata.
+     */
+    void
+    set_extra_blocked_paths(std::vector<std::filesystem::path> paths);
+
+    /**
+     * @brief Set a dynamic provider returning host-specific sensitive paths (e.g., config/cert/state files).
+     */
+    void
+    set_extra_blocked_paths_provider(extra_blocked_paths_provider_t provider);
+
+    /**
+     * @brief Return true if a dynamic extra blocked paths provider has been registered.
+     */
+    bool
+    has_extra_blocked_paths_provider() const;
 
     api_result_t
     set_default_dir(std::string_view raw_dir);
@@ -230,6 +259,8 @@ namespace web_files {
 
     mutable std::mutex config_mutex_;
     std::string custom_default_dir_;
+    std::vector<std::filesystem::path> extra_blocked_paths_;
+    extra_blocked_paths_provider_t extra_blocked_paths_provider_;
 
     mutable std::mutex sessions_mutex_;
     std::unordered_map<std::string, std::shared_ptr<upload_session_t>> sessions_;

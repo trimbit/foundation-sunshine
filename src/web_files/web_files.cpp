@@ -5,9 +5,7 @@
 
 #include "web_files.h"
 
-#include "src/config.h"
 #include "src/crypto.h"
-#include "src/file_mapping/file_mapping.h"
 #include "src/logging.h"
 #include "src/platform/common.h"
 
@@ -121,26 +119,6 @@ namespace web_files {
       return out;
     }
 
-    fs::path
-    path_from_utf8(std::string_view s) {
-      if (s.empty() || !is_valid_utf8(s)) {
-        return {};
-      }
-#ifdef _WIN32
-      const int needed = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.data(), static_cast<int>(s.size()), nullptr, 0);
-      if (needed <= 0) {
-        return {};
-      }
-      std::wstring w(static_cast<std::size_t>(needed), L'\0');
-      if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.data(), static_cast<int>(s.size()), w.data(), needed) <= 0) {
-        return {};
-      }
-      return fs::path(std::move(w));
-#else
-      return fs::path(std::string(s));
-#endif
-    }
-
     std::string
     trim_ascii(std::string_view input) {
       std::size_t start = 0;
@@ -162,6 +140,63 @@ namespace web_files {
         out.push_back(static_cast<char>(std::tolower(c)));
       }
       return out;
+    }
+
+    bool
+    is_reserved_windows_name(std::string_view segment) {
+      while (!segment.empty() && (segment.back() == ' ' || segment.back() == '.')) {
+        segment.remove_suffix(1);
+      }
+      if (segment.empty()) {
+        return true;
+      }
+
+      const auto dot = segment.find('.');
+      std::string_view base_view = segment.substr(0, dot);
+      while (!base_view.empty() && base_view.back() == ' ') {
+        base_view.remove_suffix(1);
+      }
+      if (base_view.empty()) {
+        return false;
+      }
+      const std::string base = to_lower_ascii(base_view);
+
+      static constexpr std::array reserved {
+        "con",
+        "prn",
+        "aux",
+        "nul",
+        "conin$",
+        "conout$",
+        "com0",
+        "com1",
+        "com2",
+        "com3",
+        "com4",
+        "com5",
+        "com6",
+        "com7",
+        "com8",
+        "com9",
+        "com\xC2\xB9",
+        "com\xC2\xB2",
+        "com\xC2\xB3",
+        "lpt0",
+        "lpt1",
+        "lpt2",
+        "lpt3",
+        "lpt4",
+        "lpt5",
+        "lpt6",
+        "lpt7",
+        "lpt8",
+        "lpt9",
+        "lpt\xC2\xB9",
+        "lpt\xC2\xB2",
+        "lpt\xC2\xB3",
+      };
+
+      return std::find(std::begin(reserved), std::end(reserved), base) != std::end(reserved);
     }
 
     bool
@@ -533,7 +568,7 @@ namespace web_files {
         if (seg.empty() || seg == "." || seg == "..") {
           continue;
         }
-        if (file_mapping::is_reserved_windows_name(seg)) {
+        if (is_reserved_windows_name(seg)) {
           return true;
         }
         if (seg.find(':') != std::string::npos) {
@@ -558,7 +593,7 @@ namespace web_files {
             return true;
           }
         }
-        if (file_mapping::is_reserved_windows_name(seg)) {
+        if (is_reserved_windows_name(seg)) {
           return true;
         }
       }
@@ -627,6 +662,26 @@ namespace web_files {
 #endif
 
   }  // namespace
+
+  fs::path
+  path_from_utf8(std::string_view s) {
+    if (s.empty() || !is_valid_utf8(s)) {
+      return {};
+    }
+#ifdef _WIN32
+    const int needed = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.data(), static_cast<int>(s.size()), nullptr, 0);
+    if (needed <= 0) {
+      return {};
+    }
+    std::wstring w(static_cast<std::size_t>(needed), L'\0');
+    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.data(), static_cast<int>(s.size()), w.data(), needed) <= 0) {
+      return {};
+    }
+    return fs::path(std::move(w));
+#else
+    return fs::path(std::string(s));
+#endif
+  }
 
   download_info_t::~download_info_t() {
 #ifdef _WIN32
@@ -786,7 +841,7 @@ namespace web_files {
         return false;
       }
     }
-    if (file_mapping::is_reserved_windows_name(filename)) {
+    if (is_reserved_windows_name(filename)) {
       return false;
     }
     return true;
@@ -860,18 +915,44 @@ namespace web_files {
            matches_prefix(segments, { "library", "application support", "sunshine" });
   }
 
+  void
+  transfer_service_t::set_extra_blocked_paths(std::vector<fs::path> paths) {
+    std::lock_guard<std::mutex> lock(config_mutex_);
+    extra_blocked_paths_ = std::move(paths);
+  }
+
+  void
+  transfer_service_t::set_extra_blocked_paths_provider(extra_blocked_paths_provider_t provider) {
+    std::lock_guard<std::mutex> lock(config_mutex_);
+    extra_blocked_paths_provider_ = std::move(provider);
+  }
+
+  bool
+  transfer_service_t::has_extra_blocked_paths_provider() const {
+    std::lock_guard<std::mutex> lock(config_mutex_);
+    return static_cast<bool>(extra_blocked_paths_provider_);
+  }
+
   bool
   transfer_service_t::is_blocked_dynamic_path(const fs::path &canonical_target) const {
     const fs::path appdata = platf::appdata();
-    const std::array<fs::path, 7> dynamic_paths { {
-      appdata,
-      path_from_utf8(config::sunshine.credentials_file),
-      path_from_utf8(config::sunshine.config_file),
-      path_from_utf8(config::nvhttp.file_state),
-      path_from_utf8(config::nvhttp.pkey),
-      path_from_utf8(config::nvhttp.cert),
-      path_from_utf8(config::nvhttp.file_mappings),
-    } };
+    std::vector<fs::path> dynamic_paths;
+    extra_blocked_paths_provider_t provider;
+    {
+      std::lock_guard<std::mutex> lock(config_mutex_);
+      dynamic_paths.reserve(1 + extra_blocked_paths_.size());
+      dynamic_paths.push_back(appdata);
+      dynamic_paths.insert(dynamic_paths.end(), extra_blocked_paths_.begin(), extra_blocked_paths_.end());
+      provider = extra_blocked_paths_provider_;
+    }
+    if (provider) {
+      auto provided = provider();
+      dynamic_paths.insert(
+        dynamic_paths.end(),
+        std::make_move_iterator(provided.begin()),
+        std::make_move_iterator(provided.end())
+      );
+    }
 
     for (const auto &raw_entry : dynamic_paths) {
       if (raw_entry.empty()) {

@@ -2,7 +2,7 @@
   <div ref="playRootRef" class="play-root" :style="playThemeVars">
     <!-- Pre-connect configuration view -->
     <template v-if="!isStreaming">
-      <Navbar />
+      <slot name="navbar" />
       <div class="container py-4 play-setup-container">
         <div class="card play-setup-card mx-auto">
           <div class="card-header d-flex align-items-center justify-content-between py-3 px-4">
@@ -12,6 +12,7 @@
             </div>
             <div class="d-flex align-items-center gap-2">
               <button
+                v-if="serverConfig.capabilities.fileTransfer"
                 type="button"
                 class="btn btn-sm btn-outline-primary d-inline-flex align-items-center gap-1"
                 @click="toggleFileDrawer"
@@ -79,7 +80,7 @@
 
               <div class="row g-3 mb-3">
                 <!-- Resolution -->
-                <div class="col-md-5">
+                <div :class="serverConfig.capabilities.hidpiScale ? 'col-md-5' : 'col-md-8'">
                   <label for="play-resolution" class="form-label">{{ $t('play.resolution') }}</label>
                   <select id="play-resolution" class="form-select" v-model="form.resolution" :disabled="connecting">
                     <option value="window">
@@ -96,7 +97,7 @@
                 </div>
 
                 <!-- FPS -->
-                <div class="col-md-3">
+                <div :class="serverConfig.capabilities.hidpiScale ? 'col-md-3' : 'col-md-4'">
                   <label for="play-fps" class="form-label">{{ $t('play.fps') }}</label>
                   <select id="play-fps" class="form-select" v-model.number="form.fps" :disabled="connecting">
                     <option :value="30">30 FPS</option>
@@ -108,7 +109,7 @@
                 </div>
 
                 <!-- HiDPI Scale -->
-                <div class="col-md-4">
+                <div v-if="serverConfig.capabilities.hidpiScale" class="col-md-4">
                   <label for="play-scale" class="form-label">{{ $t('play.scale') }}</label>
                   <select id="play-scale" class="form-select" v-model.number="form.scale" :disabled="connecting">
                     <option v-for="opt in HIDPI_SCALE_OPTIONS" :key="opt.value" :value="opt.value">
@@ -283,6 +284,17 @@
                   <label class="form-check-label" for="play-enable-abr">{{ $t('play.enable_abr') }}</label>
                 </div>
 
+                <div v-if="serverConfig.capabilities.adaptiveResolution" class="form-check form-switch">
+                  <input
+                    id="play-enable-adaptive-res"
+                    class="form-check-input"
+                    type="checkbox"
+                    v-model="form.enableAdaptiveResolution"
+                    :disabled="connecting"
+                  />
+                  <label class="form-check-label" for="play-enable-adaptive-res">{{ $t('play.enable_adaptive_resolution') }}</label>
+                </div>
+
                 <div class="form-check form-switch" :title="serverConfig.hasTurnRelay ? '' : $t('play.force_relay_no_turn')">
                   <input
                     id="play-force-relay"
@@ -295,8 +307,8 @@
                 </div>
               </div>
 
-              <!-- Windows Virtual Display & Screen Mode (VoidLink-style) -->
-              <div v-if="isWindowsHost" class="row g-3 mb-4 align-items-center">
+              <!-- Virtual Display & Screen Mode (capability-gated, e.g. Windows VDD) -->
+              <div v-if="serverConfig.capabilities.virtualDisplay" class="row g-3 mb-4 align-items-center">
                 <div class="col-md-6">
                   <label for="play-screen-mode" class="form-label">{{ $t('play.screen_mode') }}</label>
                   <select id="play-screen-mode" class="form-select" v-model.number="form.customScreenMode" :disabled="connecting">
@@ -401,7 +413,7 @@
               <!-- Section 3: Input Settings -->
               <div class="play-section-title">{{ $t('play.section_input') }}</div>
               <div class="row g-3 mb-3">
-                <div class="col-md-4">
+                <div :class="serverConfig.capabilities.localCursor ? 'col-md-3' : 'col-md-4'">
                   <label for="play-mouse-mode" class="form-label">{{ $t('play.mouse_mode') }}</label>
                   <select id="play-mouse-mode" class="form-select" v-model="form.mouseMode" :disabled="connecting">
                     <option value="desktop">{{ $t('play.mouse_desktop') }}</option>
@@ -409,7 +421,21 @@
                   </select>
                 </div>
 
-                <div class="col-md-4">
+                <div v-if="serverConfig.capabilities.localCursor" class="col-md-3">
+                  <label for="play-cursor-mode" class="form-label">{{ $t('play.cursor_mode') }}</label>
+                  <select
+                    id="play-cursor-mode"
+                    class="form-select"
+                    v-model="form.cursorMode"
+                    :disabled="connecting || form.mouseMode === 'gaming'"
+                    :title="localCursorSupported ? '' : $t('play.cursor_local_touch_hint')"
+                  >
+                    <option value="remote">{{ $t('play.cursor_remote') }}</option>
+                    <option value="local">{{ localCursorSupported ? $t('play.cursor_local') : $t('play.cursor_local_touch') }}</option>
+                  </select>
+                </div>
+
+                <div :class="serverConfig.capabilities.localCursor ? 'col-md-3' : 'col-md-4'">
                   <label for="play-shortcuts" class="form-label">{{ $t('play.capture_shortcuts') }}</label>
                   <select id="play-shortcuts" class="form-select" v-model="form.captureShortcuts" :disabled="connecting">
                     <option value="fullscreen">{{ $t('play.shortcuts_fullscreen') }}</option>
@@ -418,7 +444,7 @@
                   </select>
                 </div>
 
-                <div class="col-md-4">
+                <div :class="serverConfig.capabilities.localCursor ? 'col-md-3' : 'col-md-4'">
                   <label for="play-touch-mode" class="form-label">{{ $t('play.touch_mode') }}</label>
                   <select id="play-touch-mode" class="form-select" v-model="form.touchMode" :disabled="connecting">
                     <option value="ios">{{ $t('play.touch_ios') }}</option>
@@ -429,7 +455,7 @@
               </div>
 
               <div class="d-flex flex-wrap gap-4 mb-4">
-                <div class="form-check form-switch">
+                <div v-if="!serverConfig.capabilities.localCursor" class="form-check form-switch">
                   <input id="play-hide-local-cursor" class="form-check-input" type="checkbox" v-model="form.hideLocalCursor" :disabled="connecting" />
                   <label class="form-check-label" for="play-hide-local-cursor">{{ $t('play.hide_local_cursor') }}</label>
                 </div>
@@ -510,6 +536,11 @@
                     <input id="play-keep-awake" class="form-check-input" type="checkbox" v-model="form.keepAwake" :disabled="connecting" />
                     <label class="form-check-label" for="play-keep-awake">{{ $t('play.keep_awake') }}</label>
                   </div>
+
+                  <div class="form-check form-switch">
+                    <input id="play-auto-reconnect" class="form-check-input" type="checkbox" v-model="form.autoReconnect" :disabled="connecting" />
+                    <label class="form-check-label" for="play-auto-reconnect">{{ $t('play.auto_reconnect') }}</label>
+                  </div>
                 </div>
               </div>
 
@@ -544,7 +575,13 @@
       v-show="isStreaming"
       ref="stageRef"
       class="play-stage"
-      :class="{ 'play-hide-cursor': form.hideLocalCursor || isPointerLocked }"
+      :class="{
+        'play-hide-cursor': serverConfig.capabilities.localCursor
+          ? effectiveCursorMode === 'remote'
+          : form.hideLocalCursor || isPointerLocked,
+        'play-local-cursor': serverConfig.capabilities.localCursor && effectiveCursorMode === 'local',
+      }"
+      :style="stageCursorStyle"
       tabindex="0"
       @dragenter.prevent="onStageDragEnter"
       @dragover.prevent="onStageDragOver"
@@ -738,7 +775,7 @@
             </button>
 
             <button
-              v-else-if="btnId === 'fileTransfer'"
+              v-else-if="btnId === 'fileTransfer' && serverConfig.capabilities.fileTransfer"
               type="button"
               class="play-hud-btn play-hud-file-btn"
               :class="{ active: fileDrawerOpen || activeFileUploads > 0 }"
@@ -1004,6 +1041,15 @@
               @change="commitLiveBitrate"
             />
             <div class="play-drawer-chips">
+              <button
+                v-if="serverConfig.capabilities.adaptiveResolution"
+                type="button"
+                class="play-chip"
+                :class="{ active: form.enableAdaptiveResolution }"
+                @click="toggleLiveAdaptiveResolution(!form.enableAdaptiveResolution)"
+              >
+                {{ $t('play.adaptive_resolution_chip') }}
+              </button>
               <button type="button" class="play-chip" :class="{ active: form.dynamicResize }" @click="form.dynamicResize = !form.dynamicResize">
                 {{ $t('play.dynamic_resize') }}
               </button>
@@ -1024,7 +1070,7 @@
               <span>{{ $t('play.sharpness') }}: <strong>{{ Math.round(form.sharpness * 100) }}%</strong></span>
               <input type="range" class="form-range w-50" min="0" max="0.75" step="0.05" v-model.number="form.sharpness" @input="onSharpnessChange" />
             </div>
-            <div class="mt-2">
+            <div v-if="serverConfig.capabilities.hidpiScale" class="mt-2">
               <div class="play-drawer-row mb-1">
                 <span>
                   {{ $t('play.scale') }}: <strong>{{ formatScaleLabel(liveScale) }}</strong>
@@ -1068,12 +1114,38 @@
               </div>
             </div>
             <div class="play-drawer-chips">
-              <button type="button" class="play-chip" :class="{ active: hostCursorEnabled }" @click="toggleHostCursor">
-                {{ $t('play.host_cursor') }}
-              </button>
-              <button type="button" class="play-chip" :class="{ active: form.hideLocalCursor }" @click="form.hideLocalCursor = !form.hideLocalCursor">
-                {{ $t('play.hide_local_cursor') }}
-              </button>
+              <template v-if="serverConfig.capabilities.localCursor">
+                <button
+                  type="button"
+                  class="play-chip"
+                  :class="{ active: effectiveCursorMode === 'remote' }"
+                  @click="selectCursorMode('remote')"
+                >
+                  <MousePointer2 :size="12" class="me-1" />{{ $t('play.cursor_remote') }}
+                </button>
+                <button
+                  type="button"
+                  class="play-chip"
+                  :class="{ active: effectiveCursorMode === 'local' }"
+                  :title="localCursorSupported ? '' : $t('play.cursor_local_touch_hint')"
+                  @click="selectCursorMode('local')"
+                >
+                  <MousePointer2 :size="12" class="me-1" />{{ $t('play.cursor_local_short') }}
+                </button>
+              </template>
+              <template v-else>
+                <button type="button" class="play-chip" :class="{ active: hostCursorEnabled }" @click="toggleHostCursor">
+                  {{ $t('play.host_cursor') }}
+                </button>
+                <button
+                  type="button"
+                  class="play-chip"
+                  :class="{ active: form.hideLocalCursor }"
+                  @click="form.hideLocalCursor = !form.hideLocalCursor"
+                >
+                  {{ $t('play.hide_local_cursor') }}
+                </button>
+              </template>
             </div>
           </div>
 
@@ -1350,11 +1422,37 @@
       <div v-if="connectionLost" ref="reconnectRef" class="play-reconnect-backdrop">
         <div class="play-reconnect-card">
           <h5 class="mb-2">{{ $t('play.connection_lost') }}</h5>
-          <p class="small text-secondary mb-3">{{ $t('play.connection_lost_desc') }}</p>
-          <div class="d-flex justify-content-center gap-2">
+          <p class="small text-secondary mb-2">
+            <template v-if="reconnecting || reconnectState.status === 'attempting'">
+              {{ $t('play.auto_reconnecting', { attempt: Math.max(1, reconnectState.attempt), max: reconnectState.maxAttempts }) }}
+            </template>
+            <template v-else-if="reconnectState.status === 'scheduled'">
+              {{
+                $t('play.auto_reconnect_countdown', {
+                  seconds: Math.max(1, reconnectState.countdownSec),
+                  attempt: Math.min(reconnectState.attempt + 1, reconnectState.maxAttempts),
+                  max: reconnectState.maxAttempts,
+                })
+              }}
+            </template>
+            <template v-else-if="reconnectState.status === 'waiting_online'">
+              {{ $t('play.auto_reconnect_waiting_online') }}
+            </template>
+            <template v-else-if="reconnectState.status === 'waiting_foreground'">
+              {{ $t('play.auto_reconnect_waiting_foreground') }}
+            </template>
+            <template v-else-if="reconnectState.status === 'exhausted'">
+              {{ $t('play.auto_reconnect_exhausted') }}
+            </template>
+            <template v-else>
+              {{ $t('play.connection_lost_desc') }}
+            </template>
+          </p>
+          <p v-if="reconnectState.lastError" class="small text-warning mb-3">{{ reconnectState.lastError }}</p>
+          <div class="d-flex justify-content-center gap-2 mt-2">
             <button type="button" class="btn btn-primary btn-sm d-inline-flex align-items-center gap-1" :disabled="reconnecting" @click="reconnectStream">
               <RotateCcw :size="14" :class="{ 'spin-icon': reconnecting }" />
-              <span>{{ $t('play.reconnect') }}</span>
+              <span>{{ reconnecting ? $t('play.reconnecting_now') : $t('play.reconnect') }}</span>
             </button>
             <button type="button" class="btn btn-outline-light btn-sm" @click="disconnectStream">
               {{ $t('play.back_to_setup') }}
@@ -1407,6 +1505,7 @@
 
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from 'vue';
+import { useI18n } from 'vue-i18n';
 import {
   Activity,
   ChevronDown,
@@ -1435,7 +1534,6 @@ import {
   VolumeX,
 } from 'lucide-vue-next';
 import './play_ui.css';
-import Navbar from './PlayNavbar.vue';
 import CustomButtonsOverlay from './CustomButtonsOverlay.vue';
 import FileTransferDrawer from './FileTransferDrawer.vue';
 import HudCustomizerDrawer from './HudCustomizerDrawer.vue';
@@ -1445,10 +1543,17 @@ import {
   getHostClipboardCombo,
   getRecommendedProfileId,
   isMacHostPlatform,
-  isWindowsHostPlatform,
   loadCustomButtonsState,
   saveCustomButtonsState,
 } from './custom_buttons.js';
+import {
+  CURSOR_MODE_LOCAL,
+  CURSOR_MODE_REMOTE,
+  createCursorShapeCache,
+  normalizeCursorMode,
+  resolveEffectiveCursorMode,
+  supportsLocalCursorMode,
+} from './cursor_controller.js';
 import {
   HUD_OPACITY_MAX,
   HUD_OPACITY_MIN,
@@ -1465,7 +1570,8 @@ import {
   loadHudConfig,
   saveHudConfig,
 } from './hud_config.js';
-import { fetchWebRtcConfig, WebRtcStreamSession } from './webrtc_session.js';
+import { fetchWebRtcConfig, normalizeServerCapabilities, WebRtcStreamSession } from './webrtc_session.js';
+import { ReconnectController } from './reconnect_controller.js';
 import { StreamInputHandler } from './input_handler.js';
 import { WebGlVideoRenderer } from './webgl_renderer.js';
 
@@ -1486,10 +1592,10 @@ const serverConfig = reactive({
   defaultPacketsize: 1200,
   iceServers: [],
   hasTurnRelay: false,
+  capabilities: normalizeServerCapabilities(),
 });
 
-const isMacHost = computed(() => isMacHostPlatform(serverConfig.platform));
-const isWindowsHost = computed(() => isWindowsHostPlatform(serverConfig.platform));
+const isMacHost = computed(() => !serverConfig.platform || isMacHostPlatform(serverConfig.platform));
 
 const HIDPI_SCALE_OPTIONS = [
   { value: 1.0, label: '1.0×', preLabel: '1.0× (Native)' },
@@ -1524,6 +1630,7 @@ const DEFAULT_FORM = {
   codec: 'auto',
   fullRange: true,
   enableAbr: false,
+  enableAdaptiveResolution: false,
   forceRelay: false,
   dynamicResize: true,
   useVdd: false,
@@ -1542,8 +1649,10 @@ const DEFAULT_FORM = {
   volume: 100,
   muteOnFocusLoss: false,
   keepAwake: false,
+  autoReconnect: true,
   enableMic: false,
   mouseMode: 'desktop',
+  cursorMode: CURSOR_MODE_REMOTE,
   hideLocalCursor: true,
   captureShortcuts: 'fullscreen',
   touchMode: isCoarsePointer ? 'ios' : 'direct',
@@ -1566,6 +1675,13 @@ const isStreaming = ref(false);
 const connectionState = ref('new');
 const connectionLost = ref(false);
 const reconnecting = ref(false);
+const reconnectState = reactive({
+  status: 'idle',
+  attempt: 0,
+  maxAttempts: 5,
+  countdownSec: 0,
+  lastError: '',
+});
 const errorMsg = ref('');
 const warningMsg = ref('');
 const hudState = ref('expanded'); // 'expanded' | 'compact' | 'icon'
@@ -1574,10 +1690,22 @@ const hudPos = reactive({ custom: false, x: 0, y: 10 });
 const hudDragging = ref(false);
 let hudDragSession = null;
 
+const adaptiveResState = reactive({
+  scaled: false,
+  width: 0,
+  height: 0,
+  baseWidth: 0,
+  baseHeight: 0,
+});
+
 const hudResolutionLabel = computed(() => {
   const w = stats.videoWidth || negotiated.value?.width || 0;
   const h = stats.videoHeight || negotiated.value?.height || 0;
-  return w && h ? `${w}×${h}` : '';
+  if (!w || !h) return '';
+  if (adaptiveResState.scaled && adaptiveResState.baseWidth > 0 && adaptiveResState.baseHeight > 0) {
+    return `${w}×${h} (↓${adaptiveResState.baseWidth}×${adaptiveResState.baseHeight})`;
+  }
+  return `${w}×${h}`;
 });
 
 const hudHasVisibleStats = computed(() => {
@@ -1784,6 +1912,25 @@ const abrPulse = ref(false);
 const micMuted = ref(false);
 const hasActiveMic = ref(false);
 const hostCursorEnabled = ref(true);
+const { t } = useI18n();
+const localCursorCss = ref('auto');
+const cursorShapeCache = createCursorShapeCache(64);
+const localCursorSupported = supportsLocalCursorMode();
+const effectiveCursorMode = computed(() => {
+  if (!serverConfig.capabilities.localCursor) {
+    return CURSOR_MODE_REMOTE;
+  }
+  return resolveEffectiveCursorMode({
+    mode: form.cursorMode,
+    mouseMode: form.mouseMode,
+    pointerLocked: isPointerLocked.value,
+  });
+});
+const stageCursorStyle = computed(() =>
+  serverConfig.capabilities.localCursor && effectiveCursorMode.value === CURSOR_MODE_LOCAL
+    ? { '--play-synced-cursor': localCursorCss.value }
+    : {},
+);
 const activeDisplayIndex = ref(0);
 const stickyMods = reactive({ cmd: false, ctrl: false, alt: false, shift: false });
 const isFullscreen = ref(false);
@@ -2008,6 +2155,7 @@ function loadSavedSettings() {
     if (['auto', 'hevc', 'h264'].includes(saved.codec)) form.codec = saved.codec;
     if (typeof saved.fullRange === 'boolean') form.fullRange = saved.fullRange;
     if (typeof saved.enableAbr === 'boolean') form.enableAbr = saved.enableAbr;
+    if (typeof saved.enableAdaptiveResolution === 'boolean') form.enableAdaptiveResolution = saved.enableAdaptiveResolution;
     if (typeof saved.forceRelay === 'boolean') form.forceRelay = saved.forceRelay;
     if (typeof saved.dynamicResize === 'boolean') form.dynamicResize = saved.dynamicResize;
     if (typeof saved.useVdd === 'boolean') form.useVdd = saved.useVdd;
@@ -2033,8 +2181,10 @@ function loadSavedSettings() {
     if (typeof saved.volume === 'number' && saved.volume >= 0 && saved.volume <= 100) form.volume = saved.volume;
     if (typeof saved.muteOnFocusLoss === 'boolean') form.muteOnFocusLoss = saved.muteOnFocusLoss;
     if (typeof saved.keepAwake === 'boolean') form.keepAwake = saved.keepAwake;
+    if (typeof saved.autoReconnect === 'boolean') form.autoReconnect = saved.autoReconnect;
     if (typeof saved.enableMic === 'boolean') form.enableMic = saved.enableMic;
     if (['desktop', 'gaming'].includes(saved.mouseMode)) form.mouseMode = saved.mouseMode;
+    form.cursorMode = normalizeCursorMode(saved.cursorMode, saved.hideLocalCursor);
     if (typeof saved.hideLocalCursor === 'boolean') form.hideLocalCursor = saved.hideLocalCursor;
     if (['never', 'fullscreen', 'always'].includes(saved.captureShortcuts)) form.captureShortcuts = saved.captureShortcuts;
     if (['ios', 'direct', 'trackpad'].includes(saved.touchMode)) form.touchMode = saved.touchMode;
@@ -2114,7 +2264,8 @@ async function loadConfig() {
   errorMsg.value = '';
   try {
     const cfg = await fetchWebRtcConfig();
-    serverConfig.platform = typeof cfg.platform === 'string' ? cfg.platform.toLowerCase() : '';
+    serverConfig.platform = typeof cfg.platform === 'string' ? cfg.platform.trim().toLowerCase() : '';
+    serverConfig.capabilities = normalizeServerCapabilities(cfg);
     if (!hadSavedCustomButtons && serverConfig.platform) {
       customButtonsState.activeProfileId = getRecommendedProfileId(customButtonsState.profiles, {
         isTouch: isCoarsePointer,
@@ -2127,8 +2278,8 @@ async function loadConfig() {
     serverConfig.hostCursor = cfg.hostCursor !== false;
     hostCursorEnabled.value = serverConfig.hostCursor;
     serverConfig.activeSessions = Number(cfg.activeSessions) || 0;
-    serverConfig.micEnabled = Boolean(cfg.micEnabled);
-    serverConfig.clipboardEnabled = Boolean(cfg.clipboardEnabled);
+    serverConfig.micEnabled = serverConfig.capabilities.mic;
+    serverConfig.clipboardEnabled = serverConfig.capabilities.clipboard;
     serverConfig.defaultPacketsize = Number(cfg.defaultPacketsize) || 1200;
     serverConfig.iceServers = Array.isArray(cfg.iceServers) ? cfg.iceServers : [];
     serverConfig.hasTurnRelay = Boolean(cfg.hasTurnRelay);
@@ -2476,7 +2627,7 @@ function onWindowPaste(e) {
     clearTimeout(activePending.fallbackTimer);
   }
 
-  const combo = activePending?.combo || getHostClipboardCombo('paste', serverConfig.platform);
+  const combo = activePending?.combo || getHostClipboardCombo('paste', serverConfig.platform || 'macos');
   const token = activePending ? activePending.token : ++pasteToken;
 
   if (!form.enableClipboard) {
@@ -2525,7 +2676,7 @@ function onWindowCopy(e) {
   // If the browser intercepted Cmd/Ctrl+C or Edit -> Copy before keydown reached the stage,
   // synthesize the host platform copy shortcut (Ctrl+C on Windows/Linux, Cmd+C on macOS).
   if (inputHandler && !inputHandler.wasRecentCopyCut(160)) {
-    const copyCombo = getHostClipboardCombo('copy', serverConfig.platform);
+    const copyCombo = getHostClipboardCombo('copy', serverConfig.platform || 'macos');
     inputHandler.sendKeyCombo(copyCombo.modifierVks, copyCombo.keyVk, copyCombo.modifiersMask);
   }
 }
@@ -2535,7 +2686,7 @@ function onWindowCut(e) {
   e.preventDefault();
 
   if (inputHandler && !inputHandler.wasRecentCopyCut(160)) {
-    const cutCombo = getHostClipboardCombo('cut', serverConfig.platform);
+    const cutCombo = getHostClipboardCombo('cut', serverConfig.platform || 'macos');
     inputHandler.sendKeyCombo(cutCombo.modifierVks, cutCombo.keyVk, cutCombo.modifiersMask);
   }
 }
@@ -2604,12 +2755,20 @@ async function releaseWakeLock() {
   }
 }
 
-async function startStream() {
-  if (connecting.value || isStreaming.value) return;
-  errorMsg.value = '';
-  warningMsg.value = '';
-  connectionLost.value = false;
-  userInitiatedDisconnect = false;
+async function startStream(opts = {}) {
+  const isReconnect = Boolean(opts?.isReconnect);
+  if (connecting.value || (!isReconnect && isStreaming.value)) {
+    return { ok: false, error: 'Stream is already connecting' };
+  }
+  if (!isReconnect) {
+    reconnectController.cancel();
+    errorMsg.value = '';
+    warningMsg.value = '';
+    connectionLost.value = false;
+    userInitiatedDisconnect = false;
+  } else {
+    warningMsg.value = '';
+  }
   connecting.value = true;
   connectionState.value = 'connecting';
 
@@ -2625,12 +2784,21 @@ async function startStream() {
 
   const newSession = new WebRtcStreamSession({
     onStateChange: (state) => {
+      if (session !== newSession) return;
       connectionState.value = state;
       if (state === 'connected') {
         connectionLost.value = false;
+        reconnectController.onConnected();
+      } else if (state === 'disconnected' && isStreaming.value && !userInitiatedDisconnect) {
+        reconnectController.onDisconnected();
       } else if ((state === 'failed' || state === 'closed') && isStreaming.value && !userInitiatedDisconnect) {
-        connectionLost.value = true;
-        releaseAllSessionInputs();
+        handleUnexpectedDisconnect(`WebRTC connection ${state}`);
+      }
+    },
+    onChannelClose: (channelName) => {
+      if (session !== newSession) return;
+      if (channelName === 'control' && isStreaming.value && !userInitiatedDisconnect) {
+        handleUnexpectedDisconnect('Control channel closed');
       }
     },
     onStats: (s) => {
@@ -2665,6 +2833,7 @@ async function startStream() {
       const prevScale = liveScale.value;
       const hasScale = typeof msg?.scale === 'number' && msg.scale >= 1.0 && msg.scale <= 2.0;
       if (msg?.ok) {
+        adaptiveResState.scaled = false;
         if (negotiated.value) {
           const next = { ...negotiated.value };
           if (msg.width > 0 && msg.height > 0) {
@@ -2717,16 +2886,69 @@ async function startStream() {
         form.enableAbr = msg.enabled;
       }
     },
+    onAdaptiveResolutionChanged: (msg) => {
+      if (typeof msg?.enabled === 'boolean') {
+        form.enableAdaptiveResolution = msg.enabled;
+      }
+      if (typeof msg?.scaled === 'boolean') {
+        const wasScaled = adaptiveResState.scaled;
+        adaptiveResState.scaled = msg.scaled;
+        adaptiveResState.width = msg.width || 0;
+        adaptiveResState.height = msg.height || 0;
+        adaptiveResState.baseWidth = msg.baseWidth || 0;
+        adaptiveResState.baseHeight = msg.baseHeight || 0;
+        if (msg.scaled && msg.width > 0 && msg.height > 0 && msg.baseWidth > 0 && msg.baseHeight > 0) {
+          showHudToast(
+            t('play.adaptive_resolution_scaled', {
+              w: msg.width,
+              h: msg.height,
+              bw: msg.baseWidth,
+              bh: msg.baseHeight,
+            }),
+          );
+        } else if (wasScaled && !msg.scaled && msg.width > 0 && msg.height > 0) {
+          showHudToast(t('play.adaptive_resolution_restored', { w: msg.width, h: msg.height }));
+        }
+      }
+    },
     onDisplaySwitched: (msg) => {
       if (typeof msg?.index === 'number') {
         activeDisplayIndex.value = msg.index;
         showHudToast(`Display #${msg.index + 1}`);
       }
     },
+    onChannelReady: (label) => {
+      if (session !== newSession) return;
+      if (label === 'control') {
+        cursorShapeCache.clear();
+        localCursorCss.value = 'auto';
+        if (serverConfig.capabilities.localCursor) {
+          newSession.setCursorMode(
+            effectiveCursorMode.value,
+            effectiveCursorMode.value === CURSOR_MODE_LOCAL && localCursorSupported,
+          );
+        }
+      }
+    },
     onHostCursorChanged: (msg) => {
       if (typeof msg?.enabled === 'boolean') {
         hostCursorEnabled.value = msg.enabled;
-        showHudToast(`Host cursor: ${msg.enabled ? 'ON' : 'OFF'}`);
+      }
+    },
+    onCursorModeChanged: (msg) => {
+      if (typeof msg?.hostCursor === 'boolean') {
+        hostCursorEnabled.value = msg.hostCursor;
+      }
+      if (msg?.mode === CURSOR_MODE_REMOTE) {
+        cursorShapeCache.clear();
+        localCursorCss.value = 'auto';
+      }
+    },
+    onCursorShape: (msg) => {
+      if (session !== newSession || effectiveCursorMode.value !== CURSOR_MODE_LOCAL) return;
+      const applied = cursorShapeCache.applyMessage(msg);
+      if (applied) {
+        localCursorCss.value = applied.cssValue;
       }
     },
     onAutoplayMuted: () => {
@@ -2737,9 +2959,10 @@ async function startStream() {
       warningMsg.value = msg;
     },
     onError: (msg) => {
+      if (session !== newSession) return;
       if (isStreaming.value) {
         if (!userInitiatedDisconnect) {
-          connectionLost.value = true;
+          handleUnexpectedDisconnect(msg);
         }
         showHudToast(msg);
       } else {
@@ -2768,7 +2991,7 @@ async function startStream() {
       }
     }
 
-    if (isUnmounted || session !== newSession) return;
+    if (isUnmounted || session !== newSession) return { ok: false, error: 'Session cancelled' };
 
     const bitrateMbps = Math.max(1, Math.min(150, Math.round(Number(form.bitrateMbps) || 20)));
     liveBitrateMbps.value = bitrateMbps;
@@ -2778,11 +3001,11 @@ async function startStream() {
         height,
         fps: form.fps,
         bitrateKbps: bitrateMbps * 1000,
-        scale: form.scale,
+        scale: serverConfig.capabilities.hidpiScale ? form.scale : 1.0,
         codec: form.codec,
         appid: form.appid,
-        useVdd: isWindowsHost.value ? Boolean(form.useVdd) : false,
-        customScreenMode: isWindowsHost.value ? form.customScreenMode : -1,
+        useVdd: serverConfig.capabilities.virtualDisplay ? Boolean(form.useVdd) : false,
+        customScreenMode: serverConfig.capabilities.virtualDisplay ? form.customScreenMode : -1,
         enableMic: form.enableMic && serverConfig.micEnabled,
         enableClipboard: form.enableClipboard && serverConfig.clipboardEnabled,
         hostAudio: form.hostAudio,
@@ -2793,6 +3016,7 @@ async function startStream() {
         audioSilenceSuppression: form.audioSilenceSuppression,
         fullRange: form.fullRange,
         enableAbr: form.enableAbr,
+        enableAdaptiveResolution: serverConfig.capabilities.adaptiveResolution && form.enableAdaptiveResolution,
         forceRelay: form.forceRelay && activeHasTurn,
         iceServers: activeIceServers,
         packetsize: form.packetsize,
@@ -2805,28 +3029,33 @@ async function startStream() {
       if (result && (isUnmounted || session !== newSession)) {
         await newSession.disconnect({ beacon: false, notifyServer: true }).catch(() => {});
       }
-      return;
+      return { ok: false, error: 'Session cancelled' };
     }
     negotiated.value = result.negotiated;
     liveScale.value = snapScaleOption(result.negotiated?.scale ?? form.scale);
     scaleUpdating.value = false;
     isStreaming.value = true;
-    closeActiveDrawer('hud', { restoreFocus: false });
+    connectionLost.value = false;
+    if (!isReconnect) {
+      closeActiveDrawer('hud', { restoreFocus: false });
+      hudState.value =
+        form.hudMode === 'icon'
+          ? 'icon'
+          : form.hudMode === 'collapsed'
+            ? 'compact'
+            : 'expanded';
+    }
     hasActiveMic.value = newSession.hasMic();
     micMuted.value = false;
-    hudState.value =
-      form.hudMode === 'icon'
-        ? 'icon'
-        : form.hudMode === 'collapsed'
-          ? 'compact'
-          : 'expanded';
     hudKeysOpen.value = false;
     if (form.keepAwake) {
       acquireWakeLock();
     }
 
     await nextTick();
-    if (isUnmounted || session !== newSession || !isStreaming.value) return;
+    if (isUnmounted || session !== newSession || !isStreaming.value) {
+      return { ok: false, error: 'Session cancelled' };
+    }
     if (typeof window !== 'undefined') {
       window.scrollTo(0, 0);
     }
@@ -2839,7 +3068,9 @@ async function startStream() {
     clampHudPosition();
     stageRef.value?.focus();
     await newSession.ensureVideoPlayback();
-    if (isUnmounted || session !== newSession || !isStreaming.value) return;
+    if (isUnmounted || session !== newSession || !isStreaming.value) {
+      return { ok: false, error: 'Session cancelled' };
+    }
     startRendererIfNeeded();
 
     inputHandler = new StreamInputHandler({
@@ -2877,16 +3108,23 @@ async function startStream() {
     });
     inputHandler.attach();
 
-    if (form.displayMode === 'fullscreen' && !document.fullscreenElement) {
+    if (!isReconnect && form.displayMode === 'fullscreen' && !document.fullscreenElement) {
       toggleFullscreen();
     } else if (form.captureShortcuts === 'always' && navigator.keyboard?.lock) {
       navigator.keyboard.lock().catch(() => {});
     }
+    return { ok: true };
   } catch (err) {
+    const msg = err?.message || 'Failed to establish WebRTC session';
     if (session === newSession && !isUnmounted) {
-      errorMsg.value = err?.message || 'Failed to establish WebRTC session';
-      await cleanupLocalSession({ notifyServer: false });
+      if (isReconnect) {
+        await cleanupLocalSession({ beacon: false, notifyServer: false, keepStage: true });
+      } else {
+        errorMsg.value = msg;
+        await cleanupLocalSession({ notifyServer: false });
+      }
     }
+    return { ok: false, error: msg };
   } finally {
     connecting.value = false;
   }
@@ -3077,6 +3315,13 @@ function toggleLiveAbr(enabled) {
   }
 }
 
+function toggleLiveAdaptiveResolution(enabled) {
+  form.enableAdaptiveResolution = Boolean(enabled);
+  if (session?.setAdaptiveResolution(form.enableAdaptiveResolution)) {
+    showHudToast(`${t('play.adaptive_resolution_chip')}: ${form.enableAdaptiveResolution ? 'ON' : 'OFF'}`);
+  }
+}
+
 function fitWindowNow() {
   if (!session) return;
   const target = windowResolution.value;
@@ -3122,6 +3367,31 @@ function toggleHostCursor() {
   hostCursorEnabled.value = next;
   session?.setHostCursor(next);
 }
+
+function selectCursorMode(mode) {
+  if (!serverConfig.capabilities.localCursor) return;
+  const next = normalizeCursorMode(mode);
+  form.cursorMode = next;
+  if (next === CURSOR_MODE_LOCAL && (form.mouseMode === 'gaming' || isPointerLocked.value)) {
+    showHudToast(t('play.cursor_gaming_locked_hint'));
+    return;
+  }
+  if (next === CURSOR_MODE_LOCAL && !localCursorSupported) {
+    showHudToast(t('play.cursor_local_touch_hint'));
+    return;
+  }
+  showHudToast(next === CURSOR_MODE_LOCAL ? t('play.cursor_local') : t('play.cursor_remote'));
+}
+
+watch(effectiveCursorMode, (next) => {
+  if (next !== CURSOR_MODE_LOCAL) {
+    cursorShapeCache.clear();
+    localCursorCss.value = 'auto';
+  }
+  if (isStreaming.value && session && serverConfig.capabilities.localCursor) {
+    session.setCursorMode(next, next === CURSOR_MODE_LOCAL && localCursorSupported);
+  }
+});
 
 function toggleTouchMode() {
   if (form.touchMode === 'ios') {
@@ -3482,18 +3752,66 @@ function handleShortcut(action, payload = null) {
   }
 }
 
-async function reconnectStream() {
-  if (reconnecting.value) return;
-  reconnecting.value = true;
-  try {
-    await cleanupLocalSession({ beacon: false, notifyServer: false });
-    await startStream();
-  } finally {
-    reconnecting.value = false;
+function handleUnexpectedDisconnect(reason = '') {
+  connectionLost.value = true;
+  releaseAllSessionInputs();
+  reconnectController.onConnectionLost(reason);
+}
+
+function handleForegroundHealthyResume() {
+  if (!isStreaming.value || !session) return;
+  session.ensureVideoPlayback();
+  session.requestIdr();
+  startRendererIfNeeded();
+  if (form.keepAwake && !wakeLockSentinel) {
+    acquireWakeLock();
+  }
+  if (form.enableClipboard) {
+    if (pendingRemoteClipboardText) {
+      flushPendingRemoteClipboard();
+    } else if (clipboardReadState === 'granted') {
+      syncClipboardToHost(false);
+    }
   }
 }
 
-async function cleanupLocalSession({ beacon = false, notifyServer = true } = {}) {
+async function performReconnectAttempt() {
+  connectionLost.value = true;
+  await cleanupLocalSession({ beacon: true, notifyServer: true, keepStage: true });
+  if (isUnmounted || userInitiatedDisconnect || !isStreaming.value) {
+    return { ok: false, error: 'Reconnect cancelled' };
+  }
+  return startStream({ isReconnect: true });
+}
+
+const reconnectController = new ReconnectController({
+  isEnabled: () => Boolean(form.autoReconnect),
+  shouldReconnect: () => isStreaming.value && !userInitiatedDisconnect && !isUnmounted,
+  isHidden: () => typeof document !== 'undefined' && document.visibilityState === 'hidden',
+  isOnline: () => (typeof navigator !== 'undefined' && typeof navigator.onLine === 'boolean' ? navigator.onLine : true),
+  getHealth: () => (session ? session.getConnectionHealth() : 'closed'),
+  doReconnect: () => performReconnectAttempt(),
+  onResumeHealthy: () => handleForegroundHealthyResume(),
+  onStateChange: (snap) => {
+    reconnectState.status = snap.status;
+    reconnectState.attempt = snap.attempt;
+    reconnectState.maxAttempts = snap.maxAttempts;
+    reconnectState.countdownSec = snap.countdownSec;
+    reconnectState.lastError = snap.lastError;
+    reconnecting.value = snap.status === 'attempting';
+  },
+});
+
+async function reconnectStream() {
+  if (reconnecting.value) return;
+  if (isStreaming.value && !userInitiatedDisconnect) {
+    reconnectController.triggerManualReconnect();
+    return;
+  }
+  await startStream();
+}
+
+async function cleanupLocalSession({ beacon = false, notifyServer = true, keepStage = false } = {}) {
   clearTimeout(resizeTimer);
   resizeTimer = null;
   clearTimeout(orientationTimer);
@@ -3511,26 +3829,38 @@ async function cleanupLocalSession({ beacon = false, notifyServer = true } = {})
   }
   customButtonsEditing.value = false;
   customOverlayRef.value?.releaseAllVirtualInputs();
+  cursorShapeCache.clear();
+  localCursorCss.value = 'auto';
+  adaptiveResState.scaled = false;
+  adaptiveResState.width = 0;
+  adaptiveResState.height = 0;
+  adaptiveResState.baseWidth = 0;
+  adaptiveResState.baseHeight = 0;
   if (session) {
     const active = session;
     session = null;
     activeSession.value = null;
     await active.disconnect({ beacon, notifyServer });
   }
-  if (document.fullscreenElement) {
+  if (!keepStage && document.fullscreenElement) {
     try {
       await document.exitFullscreen();
     } catch (_) {}
   }
-  if (navigator.keyboard?.unlock) {
+  if (!keepStage && navigator.keyboard?.unlock) {
     try {
       navigator.keyboard.unlock();
     } catch (_) {}
   }
-  isStreaming.value = false;
-  connectionLost.value = false;
-  if (activeDrawer.value !== 'files') {
-    activeDrawer.value = null;
+  if (!keepStage) {
+    isStreaming.value = false;
+    connectionLost.value = false;
+    if (activeDrawer.value !== 'files') {
+      activeDrawer.value = null;
+    }
+    isFullscreen.value = false;
+  } else {
+    connectionLost.value = true;
   }
   hudKeysOpen.value = false;
   softKeyboardOpen.value = false;
@@ -3548,9 +3878,8 @@ async function cleanupLocalSession({ beacon = false, notifyServer = true } = {})
   hasActiveMic.value = false;
   micMuted.value = false;
   isPointerLocked.value = false;
-  isFullscreen.value = false;
   negotiated.value = null;
-  connectionState.value = 'new';
+  connectionState.value = keepStage ? 'connecting' : 'new';
   stats.fps = 0;
   stats.bitrateMbps = 0;
   stats.rttMs = 0;
@@ -3570,6 +3899,7 @@ async function cleanupLocalSession({ beacon = false, notifyServer = true } = {})
 
 async function disconnectStream() {
   userInitiatedDisconnect = true;
+  reconnectController.cancel();
   await cleanupLocalSession({ beacon: false, notifyServer: true });
 }
 
@@ -3700,6 +4030,42 @@ function onPageUnload() {
   }
 }
 
+function onPageHide() {
+  const shouldResumeOnReturn = isStreaming.value && !userInitiatedDisconnect && !isUnmounted;
+  onPageUnload();
+  if (shouldResumeOnReturn) {
+    connectionLost.value = true;
+    connectionState.value = 'closed';
+    reconnectController.markPendingForegroundReconnect();
+  }
+}
+
+function onPageShow() {
+  if (typeof document === 'undefined' || document.visibilityState !== 'hidden') {
+    reconnectController.onForegroundResume();
+  }
+}
+
+function onVisibilityChange() {
+  if (typeof document === 'undefined') return;
+  if (document.visibilityState === 'hidden') {
+    if (isStreaming.value) {
+      releaseAllSessionInputs();
+    }
+    reconnectController.onVisibilityHidden();
+  } else {
+    reconnectController.onForegroundResume();
+  }
+}
+
+function onNetworkOnline() {
+  reconnectController.onOnline();
+}
+
+function onNetworkOffline() {
+  reconnectController.onOffline();
+}
+
 watch(hudKeysOpen, () => {
   nextTick(() => {
     clampHudPosition();
@@ -3716,7 +4082,11 @@ onMounted(() => {
   window.visualViewport?.addEventListener('resize', onVisualViewportChange);
   window.visualViewport?.addEventListener('scroll', onVisualViewportChange);
   window.addEventListener('beforeunload', onPageUnload);
-  window.addEventListener('pagehide', onPageUnload);
+  window.addEventListener('pagehide', onPageHide);
+  window.addEventListener('pageshow', onPageShow);
+  window.addEventListener('online', onNetworkOnline);
+  window.addEventListener('offline', onNetworkOffline);
+  document.addEventListener('visibilitychange', onVisibilityChange);
   window.addEventListener('focus', onWindowFocus);
   window.addEventListener('blur', onWindowBlur);
   window.addEventListener('pointerdown', onWindowPointerDown, { capture: true });
@@ -3730,6 +4100,7 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   isUnmounted = true;
+  reconnectController.destroy();
   cancelPendingPaste();
   if (clipboardPermissionStatus) {
     clipboardPermissionStatus.onchange = null;
@@ -3751,7 +4122,11 @@ onBeforeUnmount(() => {
   window.visualViewport?.removeEventListener('resize', onVisualViewportChange);
   window.visualViewport?.removeEventListener('scroll', onVisualViewportChange);
   window.removeEventListener('beforeunload', onPageUnload);
-  window.removeEventListener('pagehide', onPageUnload);
+  window.removeEventListener('pagehide', onPageHide);
+  window.removeEventListener('pageshow', onPageShow);
+  window.removeEventListener('online', onNetworkOnline);
+  window.removeEventListener('offline', onNetworkOffline);
+  document.removeEventListener('visibilitychange', onVisibilityChange);
   window.removeEventListener('focus', onWindowFocus);
   window.removeEventListener('blur', onWindowBlur);
   window.removeEventListener('pointerdown', onWindowPointerDown, { capture: true });
@@ -3807,6 +4182,12 @@ onBeforeUnmount(() => {
 .play-stage.play-hide-cursor .play-video,
 .play-stage.play-hide-cursor .play-canvas {
   cursor: none !important;
+}
+
+.play-stage.play-local-cursor,
+.play-stage.play-local-cursor .play-video,
+.play-stage.play-local-cursor .play-canvas {
+  cursor: var(--play-synced-cursor, auto);
 }
 
 .play-viewport {

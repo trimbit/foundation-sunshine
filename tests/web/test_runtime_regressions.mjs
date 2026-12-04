@@ -5,6 +5,8 @@ import {
   WebRtcStreamSession,
   buildOfferPayload,
   getOrCreateClientId,
+  normalizeServerCapabilities,
+  setCsrfHeadersProvider,
   waitForIceGathering,
 } from '../../src_assets/common/play/src/webrtc_session.js';
 import { StreamInputHandler } from '../../src_assets/common/play/src/input_handler.js';
@@ -56,7 +58,25 @@ test('WebRtcStreamSession disconnect({ beacon: true }) uses keepalive fetch with
     assert.equal(fetchCalls[0].init.keepalive, true);
     assert.equal(fetchCalls[0].init.headers['X-CSRF-Token'], 'csrf-secret-123');
     assert.equal(JSON.parse(fetchCalls[0].init.body).sessionId, 'sess-beacon-1');
+
+    // Custom CSRF provider overrides cookie extraction (used by Win shell).
+    setCsrfHeadersProvider(() => ({ 'X-CSRF-Token': 'provider-token-456' }));
+    const session2 = new WebRtcStreamSession();
+    session2.sessionId = 'sess-beacon-2';
+    await session2.disconnect({ beacon: true, notifyServer: true });
+    assert.equal(fetchCalls.length, 2);
+    assert.equal(fetchCalls[1].init.headers['X-CSRF-Token'], 'provider-token-456');
+
+    // Without CSRF cookie or provider (e.g. Mac), no X-CSRF-Token header is injected.
+    setCsrfHeadersProvider(null);
+    globalThis.document = { cookie: '' };
+    const session3 = new WebRtcStreamSession();
+    session3.sessionId = 'sess-beacon-3';
+    await session3.disconnect({ beacon: true, notifyServer: true });
+    assert.equal(fetchCalls.length, 3);
+    assert.equal(fetchCalls[2].init.headers['X-CSRF-Token'], undefined);
   } finally {
+    setCsrfHeadersProvider(null);
     if (prevDoc === undefined) delete globalThis.document;
     else globalThis.document = prevDoc;
     if (prevWin === undefined) delete globalThis.window;
@@ -372,7 +392,7 @@ test('waitForIceGathering settles early on usable candidates without waiting ful
   assert.equal(relayPc.listenerCount('icecandidate'), 0);
 });
 
-test('getOrCreateClientId persists stable UUID and buildOfferPayload forwards useVdd and customScreenMode', () => {
+test('getOrCreateClientId persists stable UUID and buildOfferPayload forwards useVdd, customScreenMode, and enableAdaptiveResolution', () => {
   const backing = new Map();
   const storage = {
     getItem: (k) => (backing.has(k) ? backing.get(k) : null),
@@ -416,6 +436,7 @@ test('getOrCreateClientId persists stable UUID and buildOfferPayload forwards us
       useVdd: true,
       customScreenMode: 3,
       enableClipboard: true,
+      enableAdaptiveResolution: true,
     },
     'v=0...',
     { micActive: false, effectiveForceRelay: false, clientId: first }
@@ -423,9 +444,91 @@ test('getOrCreateClientId persists stable UUID and buildOfferPayload forwards us
   assert.equal(payload.clientId, first);
   assert.equal(payload.useVdd, true);
   assert.equal(payload.customScreenMode, 3);
+  assert.equal(payload.enableAdaptiveResolution, true);
 
   const fallbackPayload = buildOfferPayload({ customScreenMode: 99 }, 'v=0...', { clientId: 'bad!' });
   assert.equal(fallbackPayload.useVdd, false);
   assert.equal(fallbackPayload.customScreenMode, -1);
+  assert.equal(fallbackPayload.enableAdaptiveResolution, false);
   assert.match(fallbackPayload.clientId, /^[A-Za-z0-9_-]{8,64}$/);
+});
+
+test('normalizeServerCapabilities respects explicit capabilities and falls back safely on legacy configs', () => {
+  // Explicit capabilities from new backend (Windows)
+  assert.deepEqual(
+    normalizeServerCapabilities({
+      platform: 'windows',
+      micEnabled: true,
+      clipboardEnabled: true,
+      capabilities: {
+        hidpiScale: true,
+        localCursor: false,
+        adaptiveResolution: false,
+        virtualDisplay: true,
+        mic: true,
+        clipboard: false,
+        fileTransfer: true,
+      },
+    }),
+    {
+      hidpiScale: true,
+      localCursor: false,
+      adaptiveResolution: false,
+      virtualDisplay: true,
+      mic: true,
+      clipboard: false,
+      fileTransfer: true,
+    }
+  );
+
+  // Legacy Mac backend without platform or capabilities
+  assert.deepEqual(
+    normalizeServerCapabilities({
+      micEnabled: false,
+      clipboardEnabled: true,
+    }),
+    {
+      hidpiScale: true,
+      localCursor: true,
+      adaptiveResolution: true,
+      virtualDisplay: false,
+      mic: false,
+      clipboard: true,
+      fileTransfer: true,
+    }
+  );
+
+  // Legacy Windows backend with platform only
+  assert.deepEqual(
+    normalizeServerCapabilities({
+      platform: 'windows',
+      micEnabled: true,
+      clipboardEnabled: false,
+    }),
+    {
+      hidpiScale: true,
+      localCursor: false,
+      adaptiveResolution: false,
+      virtualDisplay: true,
+      mic: true,
+      clipboard: false,
+      fileTransfer: true,
+    }
+  );
+
+  // Linux fallback without explicit capabilities
+  assert.deepEqual(
+    normalizeServerCapabilities({
+      platform: 'linux',
+    }),
+    {
+      hidpiScale: false,
+      localCursor: false,
+      adaptiveResolution: false,
+      virtualDisplay: false,
+      mic: false,
+      clipboard: false,
+      fileTransfer: true,
+    }
+  );
 });

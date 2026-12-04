@@ -3,7 +3,6 @@
  * @brief Unit tests for sandboxed Web UI file transfer (/api/files) including Windows safety checks.
  */
 
-#include "src/config.h"
 #include "src/web_files/web_files.h"
 
 #ifdef _WIN32
@@ -251,18 +250,39 @@ TEST_F(WebFilesTest, BlocksTraversalSymlinkEscapeAndSensitiveDirectories) {
   EXPECT_EQ(svc.init_upload("Downloads", "CON.txt", 16).http_status, 400);
   EXPECT_EQ(svc.init_upload(outside_dir_.string(), "evil.txt", 16).http_status, 403);
 
-  // Dynamic sensitive path blocking (configured pkey inside home sandbox)
+  // Dynamic sensitive path blocking (host-injected extra blocked paths and provider)
   const auto custom_tls = root_dir_ / "custom_tls";
   fs::create_directories(custom_tls);
   const auto custom_key = custom_tls / "server.key";
+  const auto custom_cert = custom_tls / "server.crt";
   write_text(custom_key, "PRIVATE KEY");
-  const std::string prev_pkey = config::nvhttp.pkey;
-  config::nvhttp.pkey = custom_key.string();
+  write_text(custom_cert, "CERTIFICATE");
+
+  svc.set_extra_blocked_paths({ custom_key });
   EXPECT_EQ(svc.prepare_download("custom_tls/server.key").http_status, 403);
-  const auto listed = svc.list_directory("custom_tls", true);
-  ASSERT_EQ(listed.http_status, 200);
-  EXPECT_TRUE(listed.body["entries"].empty());
-  config::nvhttp.pkey = prev_pkey;
+  EXPECT_EQ(svc.prepare_download("custom_tls/server.crt").http_status, 200);
+  {
+    const auto listed = svc.list_directory("custom_tls", true);
+    ASSERT_EQ(listed.http_status, 200);
+    ASSERT_EQ(listed.body["entries"].size(), 1u);
+    EXPECT_EQ(listed.body["entries"][0]["name"].get<std::string>(), "server.crt");
+  }
+
+  svc.set_extra_blocked_paths({});
+  EXPECT_FALSE(svc.has_extra_blocked_paths_provider());
+  svc.set_extra_blocked_paths_provider([&]() {
+    return std::vector<fs::path> { custom_key, custom_cert };
+  });
+  EXPECT_TRUE(svc.has_extra_blocked_paths_provider());
+  EXPECT_EQ(svc.prepare_download("custom_tls/server.key").http_status, 403);
+  EXPECT_EQ(svc.prepare_download("custom_tls/server.crt").http_status, 403);
+  {
+    const auto listed = svc.list_directory("custom_tls", true);
+    ASSERT_EQ(listed.http_status, 200);
+    EXPECT_TRUE(listed.body["entries"].empty());
+  }
+  svc.set_extra_blocked_paths_provider({});
+  EXPECT_FALSE(svc.has_extra_blocked_paths_provider());
 }
 
 TEST_F(WebFilesTest, ChunkedUploadRetryDuplicateRenameAndDownload) {
@@ -444,4 +464,68 @@ TEST_F(WebFilesTest, ReservedNamesDirSegmentsTildeBackslashAndConfigRollback) {
   // restore_configured_default_dir rolls back to empty cleanly
   svc.restore_configured_default_dir("");
   EXPECT_TRUE(svc.configured_default_dir().empty());
+}
+
+TEST_F(WebFilesTest, ConcurrencyLimitsChunkLimitsZeroByteHeartbeatAbsoluteTtlAndCleanup) {
+  web_files::transfer_service_t svc(root_dir_, 128, 30ms, 80ms);
+
+  // Fill all MAX_ACTIVE_UPLOADS slots -> 5th returns 429
+  std::vector<std::string> ids;
+  for (std::size_t i = 0; i < web_files::MAX_ACTIVE_UPLOADS; ++i) {
+    const auto r = svc.init_upload("Downloads", "slot_" + std::to_string(i) + ".bin", 16);
+    ASSERT_EQ(r.http_status, 200);
+    ids.push_back(r.body["uploadId"].get<std::string>());
+  }
+  EXPECT_EQ(svc.init_upload("Downloads", "overflow.bin", 16).http_status, 429);
+
+  // Chunk exceeding MAX_CHUNK_SIZE -> 413; exceeding declared total_size -> 400
+  EXPECT_EQ(svc.write_chunk(ids[0], 0, nullptr, web_files::MAX_CHUNK_SIZE + 1).http_status, 413);
+  EXPECT_EQ(svc.write_chunk(ids[0], 0, "01234567890123456", 17).http_status, 400);
+
+  // cleanup_all removes all active .part files and frees slots
+  svc.cleanup_all();
+  for (const auto &id : ids) {
+    EXPECT_FALSE(fs::exists(root_dir_ / "Downloads" / (".lumen_upload_" + id + ".part")));
+  }
+
+  // Zero-byte write_chunk must NOT refresh last_activity
+  const auto hb = svc.init_upload("Downloads", "heartbeat.bin", 16);
+  ASSERT_EQ(hb.http_status, 200);
+  const auto hb_id = hb.body["uploadId"].get<std::string>();
+  std::this_thread::sleep_for(20ms);
+  ASSERT_EQ(svc.write_chunk(hb_id, 0, "", 0).http_status, 200);
+  std::this_thread::sleep_for(20ms);
+  EXPECT_EQ(svc.prune_expired(), 1u);
+
+  // Absolute max_session_lifetime expires session even with active non-empty chunks
+  const auto abs_up = svc.init_upload("Downloads", "long.bin", 100);
+  ASSERT_EQ(abs_up.http_status, 200);
+  const auto abs_id = abs_up.body["uploadId"].get<std::string>();
+  const char byte = 'a';
+  for (int i = 0; i < 6; ++i) {
+    std::this_thread::sleep_for(18ms);
+    const auto res = svc.write_chunk(abs_id, static_cast<std::uint64_t>(i), &byte, 1);
+    if (res.http_status == 404) {
+      break;
+    }
+  }
+  std::this_thread::sleep_for(25ms);
+  const auto post_abs = svc.write_chunk(abs_id, 6, &byte, 1);
+  EXPECT_EQ(post_abs.http_status, 404);
+
+  // Orphaned .part file cleanup deletes untracked .part while preserving active & normal files
+  const auto default_dir = root_dir_ / "Downloads" / "lumen" / "webplay";
+  fs::create_directories(default_dir);
+  write_text(default_dir / ".lumen_upload_orphaned_deadbeef.part", "stale");
+  write_text(default_dir / "keep.txt", "keep");
+  const auto active = svc.init_upload("", "active.txt", 4);
+  ASSERT_EQ(active.http_status, 200);
+  const auto active_id = active.body["uploadId"].get<std::string>();
+  const auto active_part = default_dir / (".lumen_upload_" + active_id + ".part");
+
+  EXPECT_EQ(svc.cleanup_orphaned_part_files(), 1u);
+  EXPECT_FALSE(fs::exists(default_dir / ".lumen_upload_orphaned_deadbeef.part"));
+  EXPECT_TRUE(fs::exists(default_dir / "keep.txt"));
+  EXPECT_TRUE(fs::exists(active_part));
+  svc.cleanup_all();
 }

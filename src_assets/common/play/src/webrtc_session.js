@@ -7,8 +7,6 @@
  *   POST /api/webrtc/stop   -> { sessionId }
  */
 
-import { csrfHeaders } from './play_session_guard.js';
-
 const ICE_GATHER_TIMEOUT_MS = 800;
 const ICE_GATHER_TIMEOUT_EXTERNAL_MS = 2500;
 const ICE_GATHER_HOST_SETTLE_MS = 60;
@@ -21,9 +19,72 @@ const JITTER_CLEAN_HOLD_MS = 3000;
 const MOTION_BUFFER_HIGH_WATER = 65536;
 const CONTROL_BUFFER_HIGH_WATER = 1024 * 1024;
 const DEFAULT_MAX_SCTP_MESSAGE_SIZE = 256 * 1024;
+const CSRF_HEADER = 'X-CSRF-Token';
 export const CLIENT_ID_STORAGE_KEY = 'lumen.play.clientId.v1';
 const CLIENT_ID_RE = /^[A-Za-z0-9_-]{8,64}$/;
 let memoryFallbackClientId = '';
+let csrfHeadersProvider = null;
+
+export function setCsrfHeadersProvider(provider) {
+  csrfHeadersProvider = typeof provider === 'function' ? provider : null;
+}
+
+function readCookieValue(cookieHeader, name) {
+  if (!cookieHeader || !name) return '';
+  const pairs = String(cookieHeader).split(';');
+  for (const rawPair of pairs) {
+    const idx = rawPair.indexOf('=');
+    if (idx <= 0) continue;
+    const key = rawPair.slice(0, idx).trim();
+    if (key === name) {
+      return decodeURIComponent(rawPair.slice(idx + 1).trim());
+    }
+  }
+  return '';
+}
+
+function readFallbackCsrfHeaders() {
+  const cookieHeader = globalThis.document?.cookie;
+  if (!cookieHeader) return {};
+  const locationPort = globalThis.window?.location?.port;
+  const candidates = [];
+  if (locationPort) {
+    const p = Number(locationPort);
+    if (Number.isInteger(p) && p > 1) {
+      candidates.push(`__Host-sunshine_csrf_${p - 1}`);
+      candidates.push(`__Host-sunshine_csrf_${p}`);
+    }
+  }
+  candidates.push('__Host-sunshine_csrf');
+  for (const name of candidates) {
+    const value = readCookieValue(cookieHeader, name);
+    if (value) return { [CSRF_HEADER]: value };
+  }
+  for (const rawPair of String(cookieHeader).split(';')) {
+    const idx = rawPair.indexOf('=');
+    if (idx <= 0) continue;
+    const key = rawPair.slice(0, idx).trim();
+    if (key === '__Host-sunshine_csrf' || key.startsWith('__Host-sunshine_csrf_')) {
+      const value = decodeURIComponent(rawPair.slice(idx + 1).trim());
+      if (value) return { [CSRF_HEADER]: value };
+    }
+  }
+  return {};
+}
+
+export function getCsrfHeaders() {
+  if (csrfHeadersProvider) {
+    try {
+      const provided = csrfHeadersProvider();
+      if (provided && typeof provided === 'object') {
+        return { ...provided };
+      }
+    } catch (_) {
+      // Fall back to cookie extraction
+    }
+  }
+  return readFallbackCsrfHeaders();
+}
 
 function generateClientUuid() {
   if (typeof globalThis.crypto?.randomUUID === 'function') {
@@ -77,6 +138,23 @@ export function normalizeCustomScreenMode(value) {
   return -1;
 }
 
+export function normalizeServerCapabilities(cfg = {}) {
+  const platform = typeof cfg?.platform === 'string' ? cfg.platform.trim().toLowerCase() : '';
+  const isWin = platform === 'windows' || platform === 'win32';
+  const isMac = platform === 'macos' || platform === 'darwin' || platform === '';
+  const caps = cfg && typeof cfg.capabilities === 'object' && cfg.capabilities !== null ? cfg.capabilities : null;
+  const pick = (key, fallback) => (caps && typeof caps[key] === 'boolean' ? caps[key] : fallback);
+  return {
+    hidpiScale: pick('hidpiScale', isMac || isWin),
+    localCursor: pick('localCursor', isMac && !isWin),
+    adaptiveResolution: pick('adaptiveResolution', isMac && !isWin),
+    virtualDisplay: pick('virtualDisplay', isWin),
+    mic: pick('mic', Boolean(cfg?.micEnabled)),
+    clipboard: pick('clipboard', Boolean(cfg?.clipboardEnabled)),
+    fileTransfer: pick('fileTransfer', true),
+  };
+}
+
 export function buildOfferPayload(options = {}, sdp = '', { micActive = false, effectiveForceRelay = false, clientId } = {}) {
   const resolvedClientId = CLIENT_ID_RE.test(String(clientId || '').trim())
     ? String(clientId).trim()
@@ -103,6 +181,7 @@ export function buildOfferPayload(options = {}, sdp = '', { micActive = false, e
     audioSilenceSuppression: options.audioSilenceSuppression !== false,
     fullRange: Boolean(options.fullRange),
     enableAbr: Boolean(options.enableAbr),
+    enableAdaptiveResolution: Boolean(options.enableAdaptiveResolution),
     forceRelay: Boolean(effectiveForceRelay),
     packetsize: Number(options.packetsize) || 0,
   };
@@ -341,10 +420,10 @@ export class WebRtcStreamSession {
   async _notifyServerStop(sessionId, { beacon = false } = {}) {
     if (!sessionId) return;
     const body = JSON.stringify({ sessionId });
-    const headers = { 'Content-Type': 'application/json', ...csrfHeaders() };
+    const headers = { 'Content-Type': 'application/json', ...getCsrfHeaders() };
     if (beacon) {
       try {
-        // navigator.sendBeacon cannot attach Foundation Sunshine's X-CSRF-Token header;
+        // navigator.sendBeacon cannot attach CSRF headers (e.g. Foundation Sunshine X-CSRF-Token);
         // fetch(..., { keepalive: true }) preserves page-unload delivery with CSRF headers intact.
         fetch('/api/webrtc/stop', {
           method: 'POST',
@@ -446,8 +525,8 @@ export class WebRtcStreamSession {
 
     pc.oniceconnectionstatechange = () => {
       const iceState = pc.iceConnectionState;
-      if (iceState === 'failed') {
-        this.callbacks.onError?.('WebRTC ICE connection failed');
+      if (iceState === 'failed' || iceState === 'closed') {
+        this.callbacks.onError?.(`WebRTC ICE connection ${iceState}`);
       }
     };
 
@@ -574,6 +653,7 @@ export class WebRtcStreamSession {
       headers: {
         'Content-Type': 'application/json',
         Accept: 'application/json',
+        ...getCsrfHeaders(),
       },
       body: JSON.stringify(payload),
     });
@@ -672,10 +752,16 @@ export class WebRtcStreamSession {
       this.callbacks.onBitrateChanged?.(msg);
     } else if (msg.type === 'abr') {
       this.callbacks.onAbrChanged?.(msg);
+    } else if (msg.type === 'adaptive_resolution') {
+      this.callbacks.onAdaptiveResolutionChanged?.(msg);
     } else if (msg.type === 'display_switched') {
       this.callbacks.onDisplaySwitched?.(msg);
     } else if (msg.type === 'host_cursor') {
       this.callbacks.onHostCursorChanged?.(msg);
+    } else if (msg.type === 'cursor_mode') {
+      this.callbacks.onCursorModeChanged?.(msg);
+    } else if (msg.type === 'cursor_shape') {
+      this.callbacks.onCursorShape?.(msg);
     }
   }
 
@@ -768,12 +854,25 @@ export class WebRtcStreamSession {
     return this.sendControlJson({ type: 'set_abr', enabled: Boolean(enabled) });
   }
 
+  setAdaptiveResolution(enabled) {
+    return this.sendControlJson({ type: 'set_adaptive_resolution', enabled: Boolean(enabled) });
+  }
+
   switchDisplay(index) {
     return this.sendControlJson({ type: 'switch_display', index: Number(index) });
   }
 
   setHostCursor(enabled) {
     return this.sendControlJson({ type: 'set_host_cursor', enabled: Boolean(enabled) });
+  }
+
+  setCursorMode(mode, syncShape = mode === 'local') {
+    const normalized = mode === 'local' ? 'local' : 'remote';
+    return this.sendControlJson({
+      type: 'set_cursor_mode',
+      mode: normalized,
+      syncShape: Boolean(syncShape),
+    });
   }
 
   hasMic() {
@@ -796,6 +895,30 @@ export class WebRtcStreamSession {
   sendClipboardPng(base64) {
     if (typeof base64 !== 'string' || base64.length === 0) return false;
     return this.sendControlJson({ type: 'clipboard_png', base64 });
+  }
+
+  getConnectionHealth() {
+    if (this.closed || !this.pc) return 'closed';
+    const connState = this.pc.connectionState;
+    const iceState = this.pc.iceConnectionState;
+    const ctrlState = this.controlChannel?.readyState;
+    if (
+      connState === 'failed' ||
+      connState === 'closed' ||
+      iceState === 'failed' ||
+      iceState === 'closed' ||
+      ctrlState === 'closed' ||
+      ctrlState === 'closing'
+    ) {
+      return 'dead';
+    }
+    if (connState === 'disconnected' || iceState === 'disconnected') {
+      return 'disconnected';
+    }
+    if (connState === 'connecting' || connState === 'new') {
+      return 'connecting';
+    }
+    return 'healthy';
   }
 
   _startStatsLoop() {

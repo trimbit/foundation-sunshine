@@ -25,10 +25,25 @@ namespace confighttp::web_files {
 
     std::mutex g_config_update_mutex;
 
+    std::vector<std::filesystem::path>
+    host_blocked_paths() {
+      return {
+        ::web_files::path_from_utf8(config::sunshine.credentials_file),
+        ::web_files::path_from_utf8(config::sunshine.config_file),
+        ::web_files::path_from_utf8(config::nvhttp.file_state),
+        ::web_files::path_from_utf8(config::nvhttp.pkey),
+        ::web_files::path_from_utf8(config::nvhttp.cert),
+        ::web_files::path_from_utf8(config::nvhttp.file_mappings),
+      };
+    }
+
     void
     ensure_configured_default_dir_seeded() {
       std::lock_guard<std::mutex> lock(g_config_update_mutex);
       auto &svc = ::web_files::default_service();
+      if (!svc.has_extra_blocked_paths_provider()) {
+        svc.set_extra_blocked_paths_provider(host_blocked_paths);
+      }
       if (svc.configured_default_dir().empty() && !config::stream.web_file_transfer_dir.empty()) {
         svc.seed_configured_default_dir(config::stream.web_file_transfer_dir);
       }
