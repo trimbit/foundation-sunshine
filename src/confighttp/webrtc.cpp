@@ -102,11 +102,20 @@ namespace confighttp::webrtc {
       nlohmann::json apps_json = nlohmann::json::array();
       const auto apps = ::webrtc::list_apps();
       for (std::size_t i = 0; i < apps.size(); ++i) {
-        apps_json.push_back({
+        nlohmann::json app_obj {
           { "name", apps[i].name },
           { "index", static_cast<int>(i) },
-          { "id", apps[i].id },
-        });
+        };
+        try {
+          std::size_t pos = 0;
+          const int parsed_id = std::stoi(apps[i].id, &pos);
+          if (pos == apps[i].id.size()) {
+            app_obj["id"] = parsed_id;
+          }
+        }
+        catch (...) {
+        }
+        apps_json.push_back(std::move(app_obj));
       }
 
       nlohmann::json codecs_json = nlohmann::json::array();
@@ -143,6 +152,26 @@ namespace confighttp::webrtc {
       }
 
       const auto active_sessions = static_cast<int>(stream::session::get_all_sessions_info().size());
+      const bool mic_enabled = config::audio.stream_mic;
+      const bool clipboard_enabled = ::webrtc::clipboard_wire::available();
+
+      nlohmann::json capabilities {
+#if defined(_WIN32) || defined(__APPLE__)
+        { "hidpiScale", true },
+#else
+        { "hidpiScale", false },
+#endif
+        { "localCursor", false },
+        { "adaptiveResolution", false },
+#ifdef _WIN32
+        { "virtualDisplay", true },
+#else
+        { "virtualDisplay", false },
+#endif
+        { "mic", mic_enabled },
+        { "clipboard", clipboard_enabled },
+        { "fileTransfer", true },
+      };
 
       nlohmann::json out {
         { "status", true },
@@ -156,11 +185,12 @@ namespace confighttp::webrtc {
         { "displays", std::move(displays_json) },
         { "hostCursor", std::atomic_ref<bool>(display_cursor).load(std::memory_order_relaxed) },
         { "activeSessions", active_sessions },
-        { "micEnabled", config::audio.stream_mic },
-        { "clipboardEnabled", ::webrtc::clipboard_wire::available() },
+        { "micEnabled", mic_enabled },
+        { "clipboardEnabled", clipboard_enabled },
         { "defaultPacketsize", ::webrtc::kDefaultPacketsize },
         { "iceServers", std::move(ice_servers_json) },
         { "hasTurnRelay", has_turn_relay },
+        { "capabilities", std::move(capabilities) },
       };
 
       write_json_reply(std::move(response), web::StatusCode::ok, out);
