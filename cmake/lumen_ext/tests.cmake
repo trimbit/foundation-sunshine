@@ -46,7 +46,6 @@ add_test(NAME webrtc_transport_unit_tests COMMAND webrtc_transport_unit_tests)
 
 add_executable(web_files_unit_tests
         ${CMAKE_SOURCE_DIR}/src/web_files/web_files.cpp
-        ${CMAKE_SOURCE_DIR}/src/file_mapping/file_mapping.cpp
         ${CMAKE_SOURCE_DIR}/tests/unit/test_web_files.cpp
         ${CMAKE_SOURCE_DIR}/tests/unit/web_files_test_stubs.cpp)
 target_include_directories(web_files_unit_tests PRIVATE
