@@ -9,8 +9,8 @@ name: Lumen Auto-Sync & Windows Patch Release
 
 on:
   schedule:
-    # Check upstream Latest release every 6 hours (runs fast on ubuntu-latest).
-    - cron: '17 */6 * * *'
+    # Check upstream Latest release every 3 days at 20:17 UTC (04:17 UTC+8).
+    - cron: '17 20 */3 * *'
   workflow_dispatch:
     inputs:
       upstream_tag:
