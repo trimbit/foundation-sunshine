@@ -37,11 +37,11 @@ namespace clipboard_blob_store {
   using blob_id = std::string;  ///< UUID v4 (canonical 36-char hex form).
 
   /// Per-blob hard size cap. Bigger uploads are rejected outright.
-  constexpr std::size_t kMaxBlobBytes = 50ULL * 1024 * 1024;  // 50 MiB
+  constexpr std::size_t kMaxBlobBytes = 64ULL * 1024 * 1024;  // 64 MiB
 
   /// Total resident bytes cap across all blobs. FIFO eviction kicks in when
   /// a put would exceed this, regardless of TTL.
-  constexpr std::size_t kMaxStoreBytes = 200ULL * 1024 * 1024;  // 200 MiB
+  constexpr std::size_t kMaxStoreBytes = 256ULL * 1024 * 1024;  // 256 MiB
 
   /// Per-blob TTL after the most recent put. Reads do NOT extend the TTL.
   constexpr int kBlobTtlSeconds = 60;
