@@ -6,7 +6,9 @@
 
 #include "auth.h"
 #include "common.h"
+#include "src/clipboard_http.h"
 #include "src/config.h"
+#include "src/file_transfer/file_transfer_http.h"
 #include "src/globals.h"
 #include "src/logging.h"
 #include "src/network.h"
@@ -170,6 +172,8 @@ namespace confighttp::webrtc {
 #endif
         { "mic", mic_enabled },
         { "clipboard", clipboard_enabled },
+        { "clipboardBlob", clipboard_enabled },
+        { "clipboardFiles", clipboard_enabled },
         { "fileTransfer", true },
       };
 
@@ -318,6 +322,26 @@ namespace confighttp::webrtc {
       });
     }
 
+    void
+    postWebRtcClipboardBlob(resp_https_t response, req_https_t request) {
+      if (!authenticate(response, request)) return;
+      auto res = clipboard_http::process_blob_upload(request);
+      response->write(res.status, res.body, res.headers);
+    }
+
+    void
+    getWebRtcClipboardBlob(resp_https_t response, req_https_t request) {
+      if (!authenticate(response, request)) return;
+      auto res = clipboard_http::process_blob_get(request);
+      response->write(res.status, res.body, res.headers);
+    }
+
+    void
+    getWebRtcClipboardFileDownload(resp_https_t response, req_https_t request) {
+      if (!authenticate(response, request)) return;
+      file_transfer_http::handle_download(*response, *request);
+    }
+
   }  // namespace
 
   void
@@ -325,6 +349,10 @@ namespace confighttp::webrtc {
     server.resource["^/api/webrtc/config$"]["GET"] = getWebRtcConfig;
     server.resource["^/api/webrtc/offer$"]["POST"] = postWebRtcOffer;
     server.resource["^/api/webrtc/stop$"]["POST"] = postWebRtcStop;
+    server.resource["^/api/webrtc/clipboard/blob$"]["POST"] = postWebRtcClipboardBlob;
+    server.resource["^/api/webrtc/clipboard/blob/([A-Za-z0-9_\\-]{1,128})$"]["GET"] = getWebRtcClipboardBlob;
+    server.resource["^/api/webrtc/clipboard/file-transfer/([0-9a-f]{64})/([0-9]{1,6})$"]["GET"] = getWebRtcClipboardFileDownload;
+    server.resource["^/api/webrtc/clipboard/file-transfer/([0-9a-f]{64})$"]["GET"] = getWebRtcClipboardFileDownload;
   }
 
   void

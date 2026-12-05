@@ -13,10 +13,12 @@
         :local-cursor-supported="localCursorSupported"
         :loading-config="loadingConfig"
         :connecting="connecting"
+        :disconnecting-all="disconnectingAll"
         :active-file-uploads="activeFileUploads"
         :error-msg="errorMsg"
         :warning-msg="warningMsg"
         @submit="startStream"
+        @disconnect-all="disconnectAllSessions"
         @reset-defaults="resetDefaults"
         @load-config="loadConfig"
         @toggle-file-drawer="toggleFileDrawer"
@@ -32,6 +34,7 @@
       ref="stageRef"
       class="play-stage"
       :class="{
+        'play-stage-portrait-split': isPortraitSplitActive,
         'play-hide-cursor':
           !customButtonsEditing &&
           (serverConfig.capabilities.localCursor
@@ -94,7 +97,7 @@
         :negotiated-summary="negotiatedSummary"
         :stats="stats"
         :adaptive-res-state="adaptiveResState"
-        :live-bitrate-mbps="liveBitrateMbps"
+        v-model:live-bitrate-mbps="liveBitrateMbps"
         :abr-pulse="abrPulse"
         :viewport-scale="viewport.scale"
         :soft-keyboard-open="softKeyboardOpen"
@@ -108,14 +111,18 @@
         :webgl-active="webglActive"
         :custom-buttons-enabled="customButtonsState.enabled"
         :custom-buttons-editing="customButtonsEditing"
+        :custom-buttons-state="customButtonsState"
+        :has-active-mic="hasActiveMic"
+        :mic-muted="micMuted"
         :show-perf-overlay="showPerfOverlay"
         :drawer-open="drawerOpen"
         :hud-customizer-open="hudCustomizerOpen"
         :sticky-mods="stickyMods"
         :window-size="windowSize"
+        :is-coarse-pointer="isCoarsePointer"
         @set-hud-state="setHudState"
         @reset-hud-position="resetHudPosition"
-        @save-hud-position="saveHudPosition(hudPos)"
+        @save-hud-position="onSaveHudPosition"
         @open-hud-customizer="openHudCustomizer"
         @reset-viewport-zoom="resetViewportZoom"
         @toggle-soft-keyboard="toggleSoftKeyboard()"
@@ -126,10 +133,17 @@
         @toggle-scale-mode="toggleScaleMode"
         @toggle-renderer="toggleRenderer"
         @toggle-audio-mute="toggleAudioMute"
+        @toggle-mic-mute="toggleMicMute"
+        @volume-change="onVolumeChange"
+        @commit-live-bitrate="commitLiveBitrate"
+        @toggle-live-abr="toggleLiveAbr"
+        @toggle-live-adaptive-resolution="toggleLiveAdaptiveResolution"
         @toggle-touch-mode="toggleTouchMode"
+        @select-touch-mode="selectTouchMode"
         @toggle-hud-keys="hudKeysOpen = !hudKeysOpen"
         @toggle-custom-buttons="toggleCustomButtons"
         @toggle-custom-buttons-edit="toggleCustomButtonsEdit"
+        @select-custom-profile="selectCustomProfile"
         @toggle-perf-overlay="showPerfOverlay = !showPerfOverlay"
         @request-idr="requestIdr"
         @disconnect="disconnectStream"
@@ -165,6 +179,7 @@
         :webgl-active="webglActive"
         :show-perf-overlay="showPerfOverlay"
         :viewport-scale="viewport.scale"
+        :disconnecting-all="disconnectingAll"
         @close="closeDrawer"
         @toggle-audio-mute="toggleAudioMute"
         @toggle-mic-mute="toggleMicMute"
@@ -176,6 +191,7 @@
         @toggle-scale-mode="toggleScaleMode"
         @toggle-renderer="toggleRenderer"
         @toggle-perf-overlay="showPerfOverlay = !showPerfOverlay"
+        @request-idr="requestIdr"
         @sharpness-change="onSharpnessChange"
         @select-live-scale="selectLiveScale"
         @switch-host-display="switchHostDisplay"
@@ -188,11 +204,13 @@
         @open-custom-profile-manager="openCustomProfileManagerFromDrawer"
         @open-custom-transfer="openCustomTransferFromDrawer"
         @reset-hud-position="resetHudPosition"
+        @reset-hud-defaults="resetHudConfig"
         @open-hud-customizer="openHudCustomizer"
         @set-hud-state="setHudState"
         @send-host-combo="sendMacCombo"
         @tap-key="tapKey"
         @disconnect="disconnectStream"
+        @disconnect-all="disconnectAllSessions"
       />
 
       <!-- Invisible off-screen input proxy for 3-finger native soft keyboard summon -->
@@ -226,6 +244,7 @@
         :soft-keyboard-open="softKeyboardOpen"
         :keyboard-lift-y="keyboardLiftY"
         :host-platform="serverConfig.platform"
+        :viewport-size="windowSize"
         @client-action="handleCustomClientAction"
         @update-kb-anchor="handleCustomKbAnchorUpdate"
         @toast="showHudToast"
@@ -239,8 +258,13 @@
         :reconnect-state="reconnectState"
         :stage-drag-active="stageDragActive"
         :file-default-dir-label="fileDefaultDirLabel"
+        :clipboard-file-offer="clipboardFileOffer"
+        :clipboard-file-offer-countdown="clipboardFileOfferCountdown"
         @reconnect="reconnectStream"
         @disconnect="disconnectStream"
+        @download-file-offer="downloadClipboardFileOffer"
+        @dismiss-file-offer="dismissClipboardFileOffer"
+        @mute-file-offers="muteClipboardFileOffers"
       />
     </div>
 
@@ -321,6 +345,7 @@ import {
   createDefaultPlayForm,
   createInitialStats,
   formatScaleLabel,
+  getViewportOrientation,
   loadHudPosition,
   loadPlaySettings,
   mapHudModeToHudState,
@@ -330,7 +355,13 @@ import {
   savePlaySettings,
   snapScaleOption,
 } from './play_settings.js';
-import { fetchWebRtcConfig, normalizeServerCapabilities, WebRtcStreamSession } from './webrtc_session.js';
+import {
+  buildClipboardFileDownloadUrl,
+  disconnectAllHostSessions,
+  fetchWebRtcConfig,
+  normalizeServerCapabilities,
+  WebRtcStreamSession,
+} from './webrtc_session.js';
 import { ReconnectController } from './reconnect_controller.js';
 import { StreamInputHandler } from './input_handler.js';
 import { WebGlVideoRenderer } from './webgl_renderer.js';
@@ -338,14 +369,20 @@ import { WebGlVideoRenderer } from './webgl_renderer.js';
 const isCoarsePointer = typeof window !== 'undefined' && Boolean(window.matchMedia?.('(pointer: coarse)').matches);
 
 const serverConfig = reactive({
+  hostName: '',
   platform: '',
   apps: [],
   codecs: ['hevc', 'h264'],
   displays: [],
   hostCursor: true,
   activeSessions: 0,
+  runningAppId: 0,
+  runningAppName: '',
+  sessions: [],
+  activeResolution: null,
   micEnabled: false,
   clipboardEnabled: false,
+  clipboardBlobSupported: false,
   defaultPacketsize: 1200,
   iceServers: [],
   hasTurnRelay: false,
@@ -358,6 +395,8 @@ const form = reactive(createDefaultPlayForm({ isCoarsePointer }));
 
 const loadingConfig = ref(true);
 const connecting = ref(false);
+const disconnectingAll = ref(false);
+const multiSessionResizeLocked = ref(false);
 const isStreaming = ref(false);
 const connectionState = ref('new');
 const connectionLost = ref(false);
@@ -372,8 +411,16 @@ const reconnectState = reactive({
 const errorMsg = ref('');
 const warningMsg = ref('');
 const hudState = ref('expanded'); // 'expanded' | 'compact' | 'icon'
-const hudConfig = reactive(loadHudConfig());
-const hudPos = reactive({ custom: false, x: 0, y: 10 });
+const hudConfig = reactive(loadHudConfig(undefined, { isTouch: isCoarsePointer }));
+const hudPos = reactive({
+  custom: false,
+  x: 0,
+  y: 10,
+  rx: undefined,
+  ry: undefined,
+  dock: 'none',
+  orientations: null,
+});
 
 const adaptiveResState = reactive({
   scaled: false,
@@ -397,7 +444,7 @@ watch(
 );
 
 function resetHudConfig() {
-  applyHudPreset(hudConfig, 'full', { includeTheme: true });
+  applyHudPreset(hudConfig, isCoarsePointer ? 'mobile' : 'full', { includeTheme: true });
 }
 
 function clampHudPosition() {
@@ -415,11 +462,23 @@ function setHudState(nextState) {
   });
 }
 
+function onSaveHudPosition(payload) {
+  const orientation = payload?.orientation || getViewportOrientation(windowSize.width, windowSize.height);
+  saveHudPosition(hudPos, { orientation });
+}
+
 function resetHudPosition() {
+  const orientation = getViewportOrientation(windowSize.width, windowSize.height);
   hudPos.custom = false;
   hudPos.x = 0;
   hudPos.y = 10;
-  saveHudPosition(hudPos);
+  hudPos.rx = undefined;
+  hudPos.ry = undefined;
+  hudPos.dock = 'none';
+  if (hudPos.orientations && typeof hudPos.orientations === 'object') {
+    delete hudPos.orientations[orientation];
+  }
+  saveHudPosition(hudPos, { orientation });
 }
 
 const touchRipples = ref([]);
@@ -582,6 +641,19 @@ watch(isStreaming, (streaming) => {
   applyStreamingDocumentChrome(streaming);
 });
 
+const isPortraitSplitActive = computed(
+  () => isStreaming.value && Boolean(form.portraitSplitLayout) && windowSize.width < windowSize.height
+);
+
+watch(isPortraitSplitActive, () => {
+  nextTick(() => {
+    if (webglRenderer) {
+      webglRenderer.syncSize(true);
+      webglRenderer.renderOnce();
+    }
+  });
+});
+
 const videoStyle = computed(() => {
   if (form.scaleMode !== 'native') {
     return {};
@@ -590,9 +662,19 @@ const videoStyle = computed(() => {
   const vh = stats.videoHeight || negotiated.value?.height || 0;
   if (!vw || !vh) return {};
   const dpr = Number(windowSize.dpr) || 1;
+  const cssW = vw / dpr;
+  const cssH = vh / dpr;
+  if (isPortraitSplitActive.value) {
+    return {
+      width: `${cssW}px`,
+      height: cssW > windowSize.width ? 'auto' : `${cssH}px`,
+      maxWidth: '100%',
+      maxHeight: '58%',
+    };
+  }
   return {
-    width: `${vw / dpr}px`,
-    height: `${vh / dpr}px`,
+    width: `${cssW}px`,
+    height: `${cssH}px`,
     maxWidth: '100%',
     maxHeight: '100%',
   };
@@ -688,7 +770,14 @@ watch(
 );
 
 function resolveDimensions() {
-  return resolveStreamDimensions(form, windowResolution.value);
+  const activeRes =
+    serverConfig.activeSessions > 0 &&
+    serverConfig.activeResolution &&
+    Number(serverConfig.activeResolution.width) > 0 &&
+    Number(serverConfig.activeResolution.height) > 0
+      ? serverConfig.activeResolution
+      : null;
+  return resolveStreamDimensions(form, windowResolution.value, activeRes);
 }
 
 async function loadConfig() {
@@ -696,6 +785,7 @@ async function loadConfig() {
   errorMsg.value = '';
   try {
     const cfg = await fetchWebRtcConfig();
+    serverConfig.hostName = typeof cfg.hostName === 'string' ? cfg.hostName.trim() : '';
     serverConfig.platform = typeof cfg.platform === 'string' ? cfg.platform.trim().toLowerCase() : '';
     serverConfig.capabilities = normalizeServerCapabilities(cfg);
     if (!hadSavedCustomButtons && serverConfig.platform) {
@@ -710,8 +800,24 @@ async function loadConfig() {
     serverConfig.hostCursor = cfg.hostCursor !== false;
     hostCursorEnabled.value = serverConfig.hostCursor;
     serverConfig.activeSessions = Number(cfg.activeSessions) || 0;
+    serverConfig.runningAppId = Number(cfg.runningAppId) || 0;
+    serverConfig.runningAppName = typeof cfg.runningAppName === 'string' ? cfg.runningAppName : '';
+    serverConfig.sessions = Array.isArray(cfg.sessions) ? cfg.sessions : [];
+    serverConfig.activeResolution =
+      cfg.activeResolution &&
+      typeof cfg.activeResolution === 'object' &&
+      Number(cfg.activeResolution.width) > 0 &&
+      Number(cfg.activeResolution.height) > 0
+        ? {
+            width: Number(cfg.activeResolution.width),
+            height: Number(cfg.activeResolution.height),
+            fps: Number(cfg.activeResolution.fps) || 0,
+            scale: Number(cfg.activeResolution.scale) || 1.0,
+          }
+        : null;
     serverConfig.micEnabled = serverConfig.capabilities.mic;
     serverConfig.clipboardEnabled = serverConfig.capabilities.clipboard;
+    serverConfig.clipboardBlobSupported = Boolean(cfg?.capabilities?.clipboardBlob);
     serverConfig.defaultPacketsize = Number(cfg.defaultPacketsize) || 1200;
     serverConfig.iceServers = Array.isArray(cfg.iceServers) ? cfg.iceServers : [];
     serverConfig.hasTurnRelay = Boolean(cfg.hasTurnRelay);
@@ -734,6 +840,67 @@ function isHudElement(el) {
       customOverlayRef.value?.containsNode?.(el) ||
       statusOverlaysRef.value?.containsNode?.(el)
   );
+}
+
+const clipboardFileOffer = ref(null);
+const clipboardFileOfferCountdown = ref(10);
+const clipboardFileOffersMuted = ref(false);
+let clipboardFileOfferTimer = null;
+
+function dismissClipboardFileOffer() {
+  if (clipboardFileOfferTimer) {
+    clearInterval(clipboardFileOfferTimer);
+    clipboardFileOfferTimer = null;
+  }
+  clipboardFileOffer.value = null;
+}
+
+function muteClipboardFileOffers() {
+  clipboardFileOffersMuted.value = true;
+  dismissClipboardFileOffer();
+  showHudToast(t('play.cb_file_offer_muted_toast'));
+}
+
+function handleIncomingClipboardFileOffer(offer) {
+  if (!isStreaming.value || !form.enableClipboard || clipboardFileOffersMuted.value || !offer) {
+    return;
+  }
+  dismissClipboardFileOffer();
+  clipboardFileOffer.value = offer;
+  clipboardFileOfferCountdown.value = 10;
+  clipboardFileOfferTimer = setInterval(() => {
+    clipboardFileOfferCountdown.value -= 1;
+    if (clipboardFileOfferCountdown.value <= 0) {
+      dismissClipboardFileOffer();
+    }
+  }, 1000);
+}
+
+function downloadClipboardFileOffer() {
+  const offer = clipboardFileOffer.value;
+  dismissClipboardFileOffer();
+  if (!offer || !Array.isArray(offer.downloadableFiles) || offer.downloadableFiles.length === 0) {
+    return;
+  }
+  const files = offer.downloadableFiles;
+  showHudToast(t('play.cb_file_offer_downloading', { count: files.length }));
+  files.forEach((file, idx) => {
+    const trigger = () => {
+      const a = document.createElement('a');
+      a.href = buildClipboardFileDownloadUrl(offer.id, file.index, offer.legacy);
+      a.download = file.name || `file-${file.index}`;
+      a.rel = 'noopener';
+      a.style.display = 'none';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+    };
+    if (idx === 0) {
+      trigger();
+    } else {
+      setTimeout(trigger, idx * 180);
+    }
+  });
 }
 
 function syncClipboardToHost(explicit = false) {
@@ -826,7 +993,8 @@ async function startStream(opts = {}) {
   connectionState.value = 'connecting';
 
   syncWindowMetrics();
-  const { width, height } = resolveDimensions();
+  const resolvedDim = resolveDimensions();
+  const { width, height } = resolvedDim;
 
   // Unlock video audio directly on user gesture
   if (videoRef.value) {
@@ -858,8 +1026,10 @@ async function startStream(opts = {}) {
       applySessionStats(stats, s);
     },
     getRenderDimensions: () => (webglActive.value && webglRenderer ? webglRenderer.getRenderDimensions() : null),
-    onClipboardText: (text) => clipboardController.handleIncomingText(text),
-    onClipboardPng: (base64) => clipboardController.handleIncomingPng(base64),
+    onClipboardText: (text, token) => clipboardController.handleIncomingText(text, token),
+    onClipboardPng: (base64, token) => clipboardController.handleIncomingPng(base64, token),
+    onClipboardPngBlob: (blob, token) => clipboardController.handleIncomingPngBlob(blob, token),
+    onClipboardFileOffer: (offer) => handleIncomingClipboardFileOffer(offer),
     onResized: (msg) => {
       clearTimeout(scaleUpdateTimer);
       scaleUpdateTimer = null;
@@ -868,6 +1038,7 @@ async function startStream(opts = {}) {
       const prevScale = liveScale.value;
       const hasScale = typeof msg?.scale === 'number' && msg.scale >= 1.0 && msg.scale <= 2.0;
       if (msg?.ok) {
+        multiSessionResizeLocked.value = false;
         adaptiveResState.scaled = false;
         if (negotiated.value) {
           const next = { ...negotiated.value };
@@ -899,9 +1070,15 @@ async function startStream(opts = {}) {
           liveScale.value = snapped;
           form.scale = snapped;
         }
-        if (wasScaleUpdating) {
+        if (msg?.reason === 'multi_session') {
+          multiSessionResizeLocked.value = true;
+          if (manualResizePending || wasScaleUpdating) {
+            showHudToast(t('play.multi_session_resize_skipped'));
+          }
+        } else if (wasScaleUpdating) {
           showHudToast('HiDPI switch failed (virtual display off or multi-session)');
         }
+        manualResizePending = false;
       }
     },
     onBitrateChanged: (msg) => {
@@ -1034,6 +1211,7 @@ async function startStream(opts = {}) {
       iceServers: activeIceServers,
       hasTurnRelay: activeHasTurn,
     });
+    connectOptions.clipboardBlob = serverConfig.clipboardBlobSupported;
     liveBitrateMbps.value = bitrateMbps;
     const result = await newSession.connect(connectOptions, videoRef.value);
 
@@ -1048,6 +1226,17 @@ async function startStream(opts = {}) {
     scaleUpdating.value = false;
     isStreaming.value = true;
     connectionLost.value = false;
+    const adoptedActiveResolution =
+      Boolean(resolvedDim.lockedToActive) ||
+      (result.negotiated?.width > 0 &&
+        result.negotiated?.height > 0 &&
+        (result.negotiated.width !== width || result.negotiated.height !== height));
+    if (adoptedActiveResolution) {
+      multiSessionResizeLocked.value = true;
+      const nw = result.negotiated?.width || width;
+      const nh = result.negotiated?.height || height;
+      showHudToast(t('play.active_resolution_adopted_toast', { res: `${nw}×${nh}` }));
+    }
     if (!isReconnect) {
       closeActiveDrawer('hud', { restoreFocus: false });
       hudState.value = mapHudModeToHudState(form.hudMode);
@@ -1254,6 +1443,11 @@ function toggleFileDrawer() {
 }
 
 function openHudCustomizer() {
+  if (isStreaming.value) {
+    quickDrawerRef.value?.setActiveTab?.('toolbar');
+    setActiveDrawer('settings');
+    return;
+  }
   setActiveDrawer('hud');
 }
 
@@ -1306,8 +1500,12 @@ function onStageDrop(e) {
   }
 }
 
-function commitLiveBitrate() {
-  const mbps = Math.max(1, Math.min(150, Math.round(Number(liveBitrateMbps.value) || 20)));
+function commitLiveBitrate(nextMbps) {
+  const candidate =
+    typeof nextMbps === 'number' && Number.isFinite(nextMbps)
+      ? nextMbps
+      : Number(liveBitrateMbps.value);
+  const mbps = Math.max(1, Math.min(150, Math.round(candidate || 20)));
   liveBitrateMbps.value = mbps;
   form.bitrateMbps = mbps;
   if (session?.setBitrate(mbps * 1000)) {
@@ -1329,11 +1527,16 @@ function toggleLiveAdaptiveResolution(enabled) {
   }
 }
 
+let manualResizePending = false;
+
 function fitWindowNow() {
   if (!session) return;
   const target = windowResolution.value;
+  manualResizePending = true;
   if (session.requestResize(target.width, target.height)) {
     showHudToast(`Resizing to ${target.width}×${target.height}...`);
+  } else {
+    manualResizePending = false;
   }
 }
 
@@ -1400,16 +1603,25 @@ watch(effectiveCursorMode, (next) => {
   }
 });
 
-function toggleTouchMode() {
-  if (form.touchMode === 'ios') {
-    form.touchMode = 'trackpad';
+function selectTouchMode(mode) {
+  if (mode !== 'ios' && mode !== 'trackpad' && mode !== 'direct') return;
+  form.touchMode = mode;
+  if (mode === 'trackpad') {
     showHudToast('Mouse / Trackpad Mode');
-  } else if (form.touchMode === 'trackpad') {
-    form.touchMode = 'direct';
+  } else if (mode === 'direct') {
     showHudToast('Direct Click / Drag Mode');
   } else {
-    form.touchMode = 'ios';
     showHudToast('iOS Native Touch Mode');
+  }
+}
+
+function toggleTouchMode() {
+  if (form.touchMode === 'ios') {
+    selectTouchMode('trackpad');
+  } else if (form.touchMode === 'trackpad') {
+    selectTouchMode('direct');
+  } else {
+    selectTouchMode('ios');
   }
 }
 
@@ -1772,6 +1984,8 @@ async function cleanupLocalSession({ beacon = false, notifyServer = true, keepSt
   scaleUpdateTimer = null;
   scaleUpdating.value = false;
   clipboardController.resetSessionState();
+  dismissClipboardFileOffer();
+  clipboardFileOffersMuted.value = false;
   releaseWakeLock();
   stopRenderer();
   if (inputHandler) {
@@ -1826,6 +2040,8 @@ async function cleanupLocalSession({ beacon = false, notifyServer = true, keepSt
   hasActiveMic.value = false;
   micMuted.value = false;
   isPointerLocked.value = false;
+  multiSessionResizeLocked.value = false;
+  manualResizePending = false;
   negotiated.value = null;
   connectionState.value = keepStage ? 'connecting' : 'new';
   resetStats(stats);
@@ -1835,6 +2051,27 @@ async function disconnectStream() {
   userInitiatedDisconnect = true;
   reconnectController.cancel();
   await cleanupLocalSession({ beacon: false, notifyServer: true });
+  loadConfig();
+}
+
+async function disconnectAllSessions() {
+  if (disconnectingAll.value) return;
+  disconnectingAll.value = true;
+  errorMsg.value = '';
+  try {
+    if (isStreaming.value || session) {
+      userInitiatedDisconnect = true;
+      reconnectController.cancel();
+      await cleanupLocalSession({ beacon: false, notifyServer: false });
+    }
+    await disconnectAllHostSessions();
+    await loadConfig();
+    showGlobalToast(t('play.disconnect_all_done'));
+  } catch (err) {
+    errorMsg.value = err?.message || t('play.disconnect_all_failed');
+  } finally {
+    disconnectingAll.value = false;
+  }
 }
 
 async function toggleFullscreen() {
@@ -1921,10 +2158,18 @@ function onResize() {
     webglRenderer.syncSize();
     webglRenderer.renderOnce();
   }
-  if (isStreaming.value && form.dynamicResize && session) {
+  if (isStreaming.value && form.dynamicResize && session && !multiSessionResizeLocked.value) {
     clearTimeout(resizeTimer);
     resizeTimer = setTimeout(() => {
-      if (!isStreaming.value || !session || !form.dynamicResize || softKeyboardOpen.value) return;
+      if (
+        !isStreaming.value ||
+        !session ||
+        !form.dynamicResize ||
+        softKeyboardOpen.value ||
+        multiSessionResizeLocked.value
+      ) {
+        return;
+      }
       syncWindowMetrics();
       const target = windowResolution.value;
       const curW = negotiated.value?.width || stats.videoWidth || 0;
@@ -2008,7 +2253,18 @@ watch(hudKeysOpen, () => {
 
 onMounted(() => {
   Object.assign(form, loadPlaySettings({ isCoarsePointer }));
-  Object.assign(hudPos, loadHudPosition());
+  const initialOri = getViewportOrientation(windowSize.width, windowSize.height);
+  const loadedHudPos = loadHudPosition({ orientation: initialOri });
+  hudPos.custom = Boolean(loadedHudPos.custom);
+  hudPos.x = Number.isFinite(loadedHudPos.x) ? loadedHudPos.x : 0;
+  hudPos.y = Number.isFinite(loadedHudPos.y) ? loadedHudPos.y : 10;
+  hudPos.rx = Number.isFinite(loadedHudPos.rx) ? loadedHudPos.rx : undefined;
+  hudPos.ry = Number.isFinite(loadedHudPos.ry) ? loadedHudPos.ry : undefined;
+  hudPos.dock = typeof loadedHudPos.dock === 'string' ? loadedHudPos.dock : 'none';
+  hudPos.orientations =
+    loadedHudPos.orientations && typeof loadedHudPos.orientations === 'object'
+      ? { ...loadedHudPos.orientations }
+      : null;
   loadConfig();
   clipboardController.initPermissionMonitor();
   window.addEventListener('resize', onResize);
@@ -2036,6 +2292,7 @@ onBeforeUnmount(() => {
   isUnmounted = true;
   reconnectController.destroy();
   clipboardController.destroy();
+  dismissClipboardFileOffer();
   clearTimeout(toastTimer);
   clearTimeout(resizeTimer);
   clearTimeout(orientationTimer);
@@ -2128,6 +2385,20 @@ onBeforeUnmount(() => {
   display: block;
   pointer-events: none;
   background: #000;
+}
+
+.play-stage-portrait-split .play-viewport {
+  align-items: flex-start;
+  justify-content: center;
+  padding-top: calc(env(safe-area-inset-top, 0px) + 52px);
+  box-sizing: border-box;
+}
+
+.play-stage-portrait-split .play-video {
+  width: 100%;
+  height: auto;
+  max-height: 58%;
+  box-shadow: 0 1px 0 rgba(255, 255, 255, 0.08);
 }
 
 .play-global-toast {
