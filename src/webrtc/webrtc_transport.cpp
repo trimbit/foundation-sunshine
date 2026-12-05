@@ -541,7 +541,8 @@ namespace webrtc {
         const auto kind = static_cast<clipboard_wire::kind_e>(wire_bytes[1]);
         if (kind != clipboard_wire::kind_e::text &&
             kind != clipboard_wire::kind_e::png &&
-            kind != clipboard_wire::kind_e::ref) {
+            kind != clipboard_wire::kind_e::ref &&
+            kind != clipboard_wire::kind_e::file_offer) {
           return false;
         }
         const std::size_t payload_size = wire_bytes.size() - clipboard_wire::kWireHeaderBytes;
@@ -551,6 +552,9 @@ namespace webrtc {
         if (kind == clipboard_wire::kind_e::png && payload_size > kMaxInlineClipboardPngBytes) {
           return false;
         }
+        if (kind == clipboard_wire::kind_e::file_offer && payload_size > kMaxDataChannelClipboardBytes - 128) {
+          return false;
+        }
         if (kind == clipboard_wire::kind_e::ref) {
           try {
             const auto *p = reinterpret_cast<const char *>(wire_bytes.data() + clipboard_wire::kWireHeaderBytes);
@@ -558,22 +562,13 @@ namespace webrtc {
             const auto id = ref.value("id", std::string {});
             const auto mime = ref.value("mime", std::string {});
             const auto declared_size = ref.value("size", std::size_t {0});
-            if (id.empty()) {
+            if (id.empty() || id.size() > 128 || declared_size == 0 || declared_size > clipboard_wire::kMaxBlobBytes) {
               return false;
             }
-            if (mime == "image/png" && declared_size > kMaxInlineClipboardPngBytes) {
-              BOOST_LOG(debug) << "WebRTC ["sv << cfg_.session_id
-                               << "]: skipping oversized PNG clipboard ref ("sv << declared_size
-                               << " bytes > SCTP safe threshold)"sv;
-              return false;
-            }
-            if (mime == "text/plain" && declared_size > kMaxDataChannelClipboardBytes - 128) {
-              BOOST_LOG(debug) << "WebRTC ["sv << cfg_.session_id
-                               << "]: skipping oversized text clipboard ref ("sv << declared_size
-                               << " bytes > SCTP safe threshold)"sv;
-              return false;
-            }
-            if (!mime.empty() && mime != "image/png" && mime != "text/plain") {
+            const auto semi = mime.find(';');
+            const auto essence = (semi == std::string::npos) ? mime : mime.substr(0, semi);
+            if (!essence.empty() && essence != "image/png" && essence.rfind("text/", 0) != 0 &&
+                essence != "application/vnd.sunshine.file-offer+json") {
               return false;
             }
           } catch (...) {
@@ -1058,6 +1053,38 @@ namespace webrtc {
               }
             }
             clipboard_bridge::bridge_t::instance().note_inbound(cfg_.launch_session_id, any_forwarded);
+          } else if (type == "clipboard_ref") {
+            if (!cfg_.enable_clipboard || !config::input.clipboard_sync) {
+              clipboard_bridge::bridge_t::instance().note_inbound(cfg_.launch_session_id, false);
+              return;
+            }
+            const auto id = json_string_or(msg, "id");
+            const auto mime = json_string_or(msg, "mime");
+            const auto size = msg.contains("size") && msg["size"].is_number_unsigned()
+              ? msg["size"].get<std::uint64_t>()
+              : std::uint64_t {0};
+            const auto token = msg.contains("token") && msg["token"].is_number_unsigned()
+              ? static_cast<std::uint32_t>(msg["token"].get<std::uint64_t>())
+              : clipboard_token_++;
+            if (id.empty() || id.size() > 128 || mime.empty() || mime.size() > 128 ||
+                size == 0 || size > clipboard_wire::kMaxBlobBytes) {
+              clipboard_bridge::bridge_t::instance().note_inbound(cfg_.launch_session_id, false);
+              return;
+            }
+            nlohmann::json ref {
+              { "id", id },
+              { "mime", mime },
+              { "size", size },
+            };
+            const auto ref_str = ref.dump();
+            auto frame = clipboard_wire::encode_frame(
+              clipboard_wire::kind_e::ref,
+              token,
+              std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t *>(ref_str.data()), ref_str.size())
+            );
+            const bool forwarded = !frame.empty() &&
+              clipboard_bridge::bridge_t::instance().on_inbound(cfg_.launch_session_id, std::move(frame));
+            clipboard_bridge::bridge_t::instance().note_inbound(cfg_.launch_session_id, forwarded);
           }
         } catch (const std::exception &e) {
           BOOST_LOG(debug) << "WebRTC ["sv << cfg_.session_id << "]: control JSON error: "sv << e.what();
@@ -1101,46 +1128,53 @@ namespace webrtc {
             }
             msg["type"] = "clipboard_text";
             msg["text"] = std::string(reinterpret_cast<const char *>(decoded->payload.data()), decoded->payload.size());
+            if (decoded->token != 0) {
+              msg["token"] = decoded->token;
+            }
           } else if (decoded->kind == clipboard_wire::kind_e::png) {
             if (decoded->payload.size() > kMaxInlineClipboardPngBytes) {
               continue;
             }
             msg["type"] = "clipboard_png";
             msg["base64"] = base64_encode(decoded->payload.data(), decoded->payload.size());
+            if (decoded->token != 0) {
+              msg["token"] = decoded->token;
+            }
+          } else if (decoded->kind == clipboard_wire::kind_e::file_offer) {
+            try {
+              auto offer = nlohmann::json::parse(
+                reinterpret_cast<const char *>(decoded->payload.data()),
+                reinterpret_cast<const char *>(decoded->payload.data()) + decoded->payload.size()
+              );
+              if (!offer.is_object()) {
+                continue;
+              }
+              msg["type"] = "clipboard_file_offer";
+              msg["offer"] = std::move(offer);
+            } catch (...) {
+              continue;
+            }
           } else if (decoded->kind == clipboard_wire::kind_e::ref) {
             try {
               const auto ref = nlohmann::json::parse(
                 reinterpret_cast<const char *>(decoded->payload.data()),
                 reinterpret_cast<const char *>(decoded->payload.data()) + decoded->payload.size()
               );
+              if (!ref.is_object()) {
+                continue;
+              }
               const auto id = ref.value("id", std::string {});
-              if (id.empty()) {
+              const auto mime = ref.value("mime", std::string {});
+              const auto size = ref.value("size", std::uint64_t {0});
+              if (id.empty() || id.size() > 128 || mime.empty() || size == 0 || size > clipboard_wire::kMaxBlobBytes) {
                 continue;
               }
-              const auto blob = clipboard_blob_store::get(id, false);
-              if (!blob.found) {
-                continue;
-              }
-              if (blob.mime == "image/png") {
-                if (blob.bytes.size() > kMaxInlineClipboardPngBytes) {
-                  BOOST_LOG(debug) << "WebRTC ["sv << cfg_.session_id
-                                   << "]: skipping oversized PNG clipboard blob ("sv << blob.bytes.size()
-                                   << " bytes > SCTP safe threshold)"sv;
-                  continue;
-                }
-                msg["type"] = "clipboard_png";
-                msg["base64"] = base64_encode(blob.bytes.data(), blob.bytes.size());
-              } else if (blob.mime == "text/plain") {
-                if (blob.bytes.size() > kMaxDataChannelClipboardBytes - 128) {
-                  BOOST_LOG(debug) << "WebRTC ["sv << cfg_.session_id
-                                   << "]: skipping oversized text clipboard blob ("sv << blob.bytes.size()
-                                   << " bytes > SCTP safe threshold)"sv;
-                  continue;
-                }
-                msg["type"] = "clipboard_text";
-                msg["text"] = std::string(reinterpret_cast<const char *>(blob.bytes.data()), blob.bytes.size());
-              } else {
-                continue;
+              msg["type"] = "clipboard_ref";
+              msg["id"] = id;
+              msg["mime"] = mime;
+              msg["size"] = size;
+              if (decoded->token != 0) {
+                msg["token"] = decoded->token;
               }
             } catch (...) {
               continue;
