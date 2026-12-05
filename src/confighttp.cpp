@@ -56,9 +56,8 @@ namespace confighttp {
     // page. Eight keeps a slow probe from taking the whole UI without a large pool.
     server.config.thread_pool_size = 8;
     // Enforce the limit while Beast is parsing and buffering the request, before
-    // individual handlers parse it. This still leaves headroom for the 10 MiB
-    // base64 cover-upload endpoint.
-    server.config.max_request_streambuf_size = 16 * 1024 * 1024;
+    // individual handlers parse it. Keep headroom for 64 MiB clipboard blobs.
+    server.config.max_request_streambuf_size = 64 * 1024 * 1024;
 
     // A concrete bind address intentionally limits remote Sunshine traffic to
     // one interface. Keep an IPv4 loopback-only Web UI listener so the local

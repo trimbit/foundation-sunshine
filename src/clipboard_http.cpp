@@ -313,6 +313,9 @@ namespace clipboard_http {
       if (s.empty() || s.size() > 128) {
         return false;
       }
+      if (s.front() == ' ' || s.front() == '\t' || s.back() == ' ' || s.back() == '\t') {
+        return false;
+      }
       auto is_token_char = [](unsigned char c) {
         if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
           return true;
@@ -325,21 +328,45 @@ namespace clipboard_http {
             return false;
         }
       };
-      auto slash = s.find('/');
-      if (slash == std::string::npos || slash == 0 || slash + 1 >= s.size()) {
-        return false;
-      }
-      // Exactly one '/'.
-      if (s.find('/', slash + 1) != std::string::npos) {
-        return false;
-      }
-      for (std::size_t i = 0; i < s.size(); ++i) {
-        if (i == slash) {
-          continue;
+      auto is_token = [&](std::string_view sv) {
+        if (sv.empty()) return false;
+        for (unsigned char c : sv) {
+          if (!is_token_char(c)) return false;
         }
-        if (!is_token_char(static_cast<unsigned char>(s[i]))) {
+        return true;
+      };
+      auto trim_ows = [](std::string_view sv) {
+        while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t')) sv.remove_prefix(1);
+        while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t')) sv.remove_suffix(1);
+        return sv;
+      };
+
+      const std::string_view view(s);
+      const auto first_semi = view.find(';');
+      const auto media_type = trim_ows(first_semi == std::string_view::npos ? view : view.substr(0, first_semi));
+      const auto slash = media_type.find('/');
+      if (slash == std::string_view::npos || media_type.find('/', slash + 1) != std::string_view::npos) {
+        return false;
+      }
+      if (!is_token(media_type.substr(0, slash)) || !is_token(media_type.substr(slash + 1))) {
+        return false;
+      }
+
+      std::size_t pos = first_semi;
+      while (pos != std::string_view::npos) {
+        const auto next = view.find(';', pos + 1);
+        const auto raw_param = (next == std::string_view::npos)
+          ? view.substr(pos + 1)
+          : view.substr(pos + 1, next - pos - 1);
+        const auto param = trim_ows(raw_param);
+        const auto eq = param.find('=');
+        if (eq == std::string_view::npos || param.find('=', eq + 1) != std::string_view::npos) {
           return false;
         }
+        if (!is_token(param.substr(0, eq)) || !is_token(param.substr(eq + 1))) {
+          return false;
+        }
+        pos = next;
       }
       return true;
     }
