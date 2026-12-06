@@ -255,20 +255,21 @@ namespace webrtc {
                     self->preopen_idr_.size(),
                     true,
                     false,
+                    now,
                     now
                   );
                   need_idr = self->preopen_pframe_seen_;
                   {
                     std::lock_guard glock {self->gate_mutex_};
                     if (need_idr) {
-                      self->frame_gate_.require_idr();
+                      self->idr_gate_.require_idr(false, now);
                     } else {
-                      self->frame_gate_.reset();
+                      self->idr_gate_.reset();
                     }
                   }
                 } else {
                   std::lock_guard glock {self->gate_mutex_};
-                  self->frame_gate_.require_idr();
+                  self->idr_gate_.require_idr(false, now);
                 }
                 self->preopen_idr_.clear();
                 self->preopen_idr_.shrink_to_fit();
@@ -281,7 +282,9 @@ namespace webrtc {
                               << "]: video track open (cached_idr="sv << (flushed_cached_idr ? "flushed"sv : "none"sv)
                               << ", request_idr="sv << (need_idr ? "yes"sv : "no"sv) << ")"sv;
               if (need_idr) {
-                self->request_idr_now();
+                const bool sent = self->request_idr_now();
+                std::lock_guard glock {self->gate_mutex_};
+                self->idr_gate_.on_idr_dispatch_result(sent, std::chrono::steady_clock::now());
               }
             }
           });
@@ -379,14 +382,20 @@ namespace webrtc {
         std::size_t size,
         bool is_idr,
         bool backlog_exceeded,
-        std::chrono::steady_clock::time_point now
+        std::chrono::steady_clock::time_point frame_ts,
+        std::chrono::steady_clock::time_point enqueue_now
       ) {
         // Convert steady_clock timestamp to 90 kHz RTP clock.
         if (!video_epoch_set_) {
-          video_epoch_ = now;
+          video_epoch_ = frame_ts;
           video_epoch_set_ = true;
+          video_epoch_steady_ns_.store(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(frame_ts.time_since_epoch()).count(),
+            std::memory_order_relaxed
+          );
+          video_epoch_ready_.store(true, std::memory_order_release);
         }
-        const auto elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(now - video_epoch_).count();
+        const auto elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(frame_ts - video_epoch_).count();
         const std::uint32_t rtp_ts = video_rtp_config_->startTimestamp +
                                      static_cast<std::uint32_t>((static_cast<std::uint64_t>(std::max<std::int64_t>(0, elapsed_us)) * 90ULL) / 1000ULL);
 
@@ -400,14 +409,12 @@ namespace webrtc {
           std::lock_guard qlock {pacer_mutex_};
           if (is_idr && backlog_exceeded && !pacer_queue_.empty()) {
             pacer_queue_.clear();
-            queued_bytes_ = 0;
           }
           for (auto &pkt : packets) {
             if (!pkt || pkt->size() < 12) {
               continue;
             }
-            queued_bytes_ += pkt->size();
-            pacer_queue_.push_back(std::move(pkt));
+            pacer_queue_.push_back(paced_packet_t {std::move(pkt), enqueue_now});
           }
         }
         return true;
@@ -423,9 +430,12 @@ namespace webrtc {
           return;
         }
 
-        const auto now = frame_timestamp.value_or(std::chrono::steady_clock::now());
+        const auto enqueue_now = std::chrono::steady_clock::now();
+        const auto frame_ts = frame_timestamp.value_or(enqueue_now);
         bool should_notify_pacer = false;
-        bool should_request_idr = false;
+        idr_gate_action_t action {};
+        std::chrono::milliseconds head_age {0};
+        std::size_t queued_packets = 0;
 
         {
           std::lock_guard vlock {video_send_mutex_};
@@ -438,7 +448,7 @@ namespace webrtc {
             constexpr std::size_t kMaxPreopenIdrBytes = 4 * 1024 * 1024;
             if (is_idr && size <= kMaxPreopenIdrBytes) {
               preopen_idr_.assign(data, data + size);
-              preopen_idr_time_ = now;
+              preopen_idr_time_ = enqueue_now;
               preopen_pframe_seen_ = false;
             } else if (!preopen_idr_.empty()) {
               preopen_pframe_seen_ = true;
@@ -447,36 +457,41 @@ namespace webrtc {
           }
 
           // Check pacing queue backlog BEFORE assigning RTP sequence numbers.
-          // Only trigger a drop when truly backed up (>80ms or >300 queued packets)
-          // so normal IDR/scroll frames never trip a self-inflicted IDR storm.
+          // Measure head-of-line packet age so freshly-enqueued 2K/4K IDR or scene-cut bursts
+          // drain smoothly without tripping self-inflicted drops.
           bool backlog_exceeded = false;
           {
             std::lock_guard qlock {pacer_mutex_};
-            const double pacing_bps = effective_pacing_bps();
-            const double queued_ms = pacing_bps > 0.0 ?
-                                       (static_cast<double>(queued_bytes_) * 8000.0 / pacing_bps) :
-                                       0.0;
-            if (queued_ms > 80.0 || pacer_queue_.size() > 300) {
-              backlog_exceeded = true;
+            queued_packets = pacer_queue_.size();
+            if (!pacer_queue_.empty()) {
+              const auto raw_age = enqueue_now - pacer_queue_.front().enqueued_at;
+              if (raw_age > std::chrono::steady_clock::duration::zero()) {
+                head_age = std::chrono::duration_cast<std::chrono::milliseconds>(raw_age);
+              }
+              backlog_exceeded = is_pacer_backlog_exceeded(queued_packets, head_age);
             }
           }
 
-          frame_gate_decision_t decision {};
           {
             std::lock_guard glock {gate_mutex_};
-            decision = frame_gate_.evaluate(is_idr, backlog_exceeded);
+            action = idr_gate_.evaluate(is_idr, backlog_exceeded, enqueue_now);
           }
 
-          if (!decision.admit) {
-            should_request_idr = decision.request_idr;
-          } else {
-            should_notify_pacer = enqueue_video_frame_locked(data, size, is_idr, backlog_exceeded, now);
+          if (action.admit) {
+            should_notify_pacer = enqueue_video_frame_locked(data, size, is_idr, backlog_exceeded, frame_ts, enqueue_now);
           }
         }
 
-        if (should_request_idr) {
-          BOOST_LOG(warning) << "WebRTC ["sv << cfg_.session_id << "]: pacing backlog drop -> requesting IDR"sv;
-          request_idr_throttled();
+        if (action.log_backlog_drop) {
+          BOOST_LOG(warning) << "WebRTC ["sv << cfg_.session_id
+                             << "]: pacing backlog drop (head_age="sv << head_age.count()
+                             << "ms, queued_pkts="sv << queued_packets
+                             << ") -> requesting IDR"sv;
+        }
+        if (action.dispatch_idr) {
+          const bool sent = request_idr_throttled();
+          std::lock_guard glock {gate_mutex_};
+          idr_gate_.on_idr_dispatch_result(sent, std::chrono::steady_clock::now());
           return;
         }
         if (should_notify_pacer) {
@@ -770,23 +785,30 @@ namespace webrtc {
         return control_dc_;
       }
 
-      void request_idr_now() {
+      bool request_idr_now() {
         if (auto ss = lock_stream_session()) {
           stream::session::request_idr(*ss);
+          return true;
         }
+        return false;
       }
 
-      void request_idr_throttled() {
+      bool request_idr_throttled() {
+        auto ss = lock_stream_session();
+        if (!ss) {
+          return false;
+        }
         const auto now = std::chrono::steady_clock::now();
         {
           std::lock_guard lg {idr_mutex_};
           if (last_idr_request_ != std::chrono::steady_clock::time_point {} &&
               (now - last_idr_request_) < 300ms) {
-            return;
+            return false;
           }
           last_idr_request_ = now;
         }
-        request_idr_now();
+        stream::session::request_idr(*ss);
+        return true;
       }
 
       void attach_datachannel(std::shared_ptr<rtc::DataChannel> dc) {
@@ -1282,10 +1304,23 @@ namespace webrtc {
         }
         last_sr_time_ = now;
 
+        // Per RFC 3550 §6.4.1, RTCP SR's RTP timestamp must correspond to the exact same instant
+        // as its NTP timestamp. Compute it from the shared video_epoch_ instead of reusing the
+        // older capture-time last_rtp_ts (which lagged by variable encode + pacer delay).
+        const auto ntp_now = current_ntp_timestamp();
+        std::uint32_t sr_rtp_ts = last_rtp_ts;
+        if (video_rtp_config_ && video_epoch_ready_.load(std::memory_order_acquire)) {
+          const auto now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count();
+          const auto epoch_ns = video_epoch_steady_ns_.load(std::memory_order_relaxed);
+          const auto elapsed_us = std::max<std::int64_t>(0, (now_ns - epoch_ns) / 1000);
+          sr_rtp_ts = video_rtp_config_->startTimestamp +
+                      static_cast<std::uint32_t>((static_cast<std::uint64_t>(elapsed_us) * 90ULL) / 1000ULL);
+        }
+
         auto sr = build_rtcp_sender_report(
           cfg_.video_ssrc,
-          current_ntp_timestamp(),
-          last_rtp_ts,
+          ntp_now,
+          sr_rtp_ts,
           sr_packet_count_,
           sr_octet_count_
         );
@@ -1354,11 +1389,10 @@ namespace webrtc {
             // pace larger IDR/burst frames in 4-packet batches at >=40 Mbps.
             const std::size_t take = (pacer_queue_.size() <= 8) ? pacer_queue_.size() : kBurstPackets;
             for (std::size_t i = 0; i < take && !pacer_queue_.empty(); ++i) {
-              auto p = std::move(pacer_queue_.front());
+              auto entry = std::move(pacer_queue_.front());
               pacer_queue_.pop_front();
-              if (p) {
-                queued_bytes_ = (queued_bytes_ >= p->size()) ? (queued_bytes_ - p->size()) : 0;
-                batch.push_back(std::move(p));
+              if (entry.packet) {
+                batch.push_back(std::move(entry.packet));
               }
             }
             queue_drained = pacer_queue_.empty();
@@ -1448,6 +1482,8 @@ namespace webrtc {
       std::shared_ptr<rtc::RtpPacketizer> packetizer_;
       bool video_epoch_set_ = false;
       std::chrono::steady_clock::time_point video_epoch_ {};
+      std::atomic<bool> video_epoch_ready_ {false};
+      std::atomic<std::int64_t> video_epoch_steady_ns_ {0};
 
       void resize_loop() {
         while (true) {
@@ -1541,7 +1577,7 @@ namespace webrtc {
       bool preopen_pframe_seen_ {false};
 
       std::mutex gate_mutex_;
-      frame_gate_t frame_gate_;
+      idr_recovery_gate_t idr_gate_;
 
       std::atomic<int> last_remb_kbps_ {0};
 
@@ -1570,10 +1606,14 @@ namespace webrtc {
       std::mutex idr_mutex_;
       std::chrono::steady_clock::time_point last_idr_request_ {};
 
+      struct paced_packet_t {
+        rtc::message_ptr packet;
+        std::chrono::steady_clock::time_point enqueued_at {};
+      };
+
       std::mutex pacer_mutex_;
       std::condition_variable pacer_cv_;
-      std::deque<rtc::message_ptr> pacer_queue_;
-      std::size_t queued_bytes_ = 0;
+      std::deque<paced_packet_t> pacer_queue_;
       std::atomic<bool> pacer_running_ {false};
       std::thread pacer_thread_;
 
@@ -1603,6 +1643,83 @@ namespace webrtc {
       config::stream.webrtc_turn_secret,
       0
     );
+  }
+
+  bool is_pacer_backlog_exceeded(
+    std::size_t queued_packets,
+    std::chrono::milliseconds head_age,
+    std::chrono::milliseconds max_head_age,
+    std::size_t max_queued_packets
+  ) noexcept {
+    if (queued_packets == 0) {
+      return false;
+    }
+    return head_age > max_head_age || queued_packets > max_queued_packets;
+  }
+
+  idr_gate_action_t idr_recovery_gate_t::evaluate(
+    bool is_idr,
+    bool backlog_exceeded,
+    std::chrono::steady_clock::time_point now
+  ) noexcept {
+    const auto decision = gate_.evaluate(is_idr, backlog_exceeded);
+    if (decision.admit) {
+      idr_request_pending_ = false;
+      last_dispatched_at_ = {};
+      return {true, false, false};
+    }
+
+    if (decision.request_idr) {
+      idr_request_pending_ = true;
+      return {false, true, true};
+    }
+
+    const bool retry_due =
+      idr_request_pending_ ||
+      last_dispatched_at_ == std::chrono::steady_clock::time_point {} ||
+      (now >= last_dispatched_at_ && (now - last_dispatched_at_) >= retry_interval_);
+    if (retry_due) {
+      idr_request_pending_ = true;
+      return {false, false, true};
+    }
+    return {false, false, false};
+  }
+
+  void idr_recovery_gate_t::on_idr_dispatch_result(
+    bool sent,
+    std::chrono::steady_clock::time_point now
+  ) noexcept {
+    if (!gate_.dropping_until_idr()) {
+      idr_request_pending_ = false;
+      last_dispatched_at_ = {};
+      return;
+    }
+    if (sent) {
+      idr_request_pending_ = false;
+      last_dispatched_at_ = now;
+    } else {
+      idr_request_pending_ = true;
+    }
+  }
+
+  void idr_recovery_gate_t::require_idr(
+    bool idr_already_requested,
+    std::chrono::steady_clock::time_point now
+  ) noexcept {
+    gate_.require_idr();
+    if (idr_already_requested) {
+      idr_request_pending_ = false;
+      last_dispatched_at_ = now;
+    } else {
+      idr_request_pending_ = true;
+      last_dispatched_at_ = {};
+    }
+  }
+
+  void idr_recovery_gate_t::reset() noexcept {
+    gate_.reset();
+    idr_request_pending_ = false;
+    last_dispatched_at_ = {};
   }
 
 #if defined(SUNSHINE_ENABLE_WEBRTC) && SUNSHINE_ENABLE_WEBRTC

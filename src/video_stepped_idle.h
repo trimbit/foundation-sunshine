@@ -12,6 +12,7 @@
 #include <chrono>
 #include <cstddef>
 #include <deque>
+#include <limits>
 #include <optional>
 
 namespace video {
@@ -28,6 +29,9 @@ namespace video {
     std::chrono::milliseconds stage2_hold { 10000 };
     std::chrono::milliseconds active_burst_window { 250 };
     std::size_t active_burst_frames { 3 };
+    std::chrono::milliseconds input_active_hold { 2000 };
+    float micro_dirty_area_threshold { 0.02f };
+    std::chrono::milliseconds micro_motion_probe_max { 1000 };
   };
 
   /**
@@ -71,14 +75,47 @@ namespace video {
     };
   }
 
+  /**
+   * @brief Compute the non-IDR P-frame byte ceiling for classifying micro-motion frames
+   * (such as a small spinning indicator in a full-window-composited app) while user input is idle.
+   */
+  [[nodiscard]] inline std::size_t
+  compute_micro_pframe_byte_threshold(int width, int height, int bitrate_kbps, double target_fps) noexcept {
+    constexpr std::size_t kMinThresholdBytes = 512;
+    const double pixels = static_cast<double>(std::max(width, 1)) * static_cast<double>(std::max(height, 1));
+    // ~0.0048 bits/pixel (~708B at 1422x830, ~1244B at 1080p) covers small animated icons/spinners
+    // while staying well below active video/scrolling P-frames.
+    const double pixel_cap = pixels * 0.0006;
+
+    double threshold = pixel_cap;
+    if (bitrate_kbps > 0 && target_fps > 0.0) {
+      // Clamp the reference framerate at 60 FPS so high-refresh sessions (120/144Hz) combined with
+      // moderate/low bitrates (e.g. 5 Mbps at 1440p) do not shrink the micro-motion ceiling below
+      // the inherent byte size of tiny UI spinners.
+      const double reference_fps = std::min(target_fps, 60.0);
+      const double frame_budget_bytes = (static_cast<double>(bitrate_kbps) * 125.0) / reference_fps;
+      const double bitrate_cap = frame_budget_bytes * 0.20;
+      threshold = std::min(threshold, bitrate_cap);
+    }
+
+    return std::max<std::size_t>(kMinThresholdBytes, static_cast<std::size_t>(std::max(0.0, threshold)));
+  }
+
   class duplicate_frame_pacer_t {
   public:
     explicit duplicate_frame_pacer_t(min_fps_pacing_t pacing)
         : _pacing { pacing } {}
 
     [[nodiscard]] std::chrono::duration<double, std::milli>
-    next_wait_timeout(std::chrono::steady_clock::time_point now) const {
-      const auto stage_timeout = current_stage_timeout(now);
+    next_wait_timeout(
+      std::chrono::steady_clock::time_point now,
+      bool has_deferred_micro_frame = false
+    ) const {
+      auto stage_timeout = current_stage_timeout(now);
+      if (has_deferred_micro_frame && _bitstream_micro_idle) {
+        const std::chrono::duration<double, std::milli> probe_cap { _pacing.micro_motion_probe_max };
+        stage_timeout = std::min(stage_timeout, probe_cap);
+      }
       if (!_last_frame_time) {
         return stage_timeout;
       }
@@ -99,10 +136,11 @@ namespace video {
     void
     on_frame_encoded(
       std::chrono::steady_clock::time_point now,
-      bool is_real_frame = true
+      bool is_real_frame = true,
+      bool counts_as_active_motion = true
     ) {
       _last_frame_time = now;
-      if (is_real_frame) {
+      if (is_real_frame && counts_as_active_motion) {
         if (!_last_active_time) {
           _last_active_time = now;
           _recent_motion_frames.clear();
@@ -128,6 +166,93 @@ namespace video {
       _next_allowed_duplicate = std::min(base + target_step, max_slot);
     }
 
+    void
+    on_encoded_pframe_size(
+      std::chrono::steady_clock::time_point now,
+      std::size_t bytes,
+      std::size_t micro_threshold_bytes,
+      bool input_active,
+      bool dirty_was_micro
+    ) {
+      constexpr std::size_t kSmallPframeConfirmCount = 6;
+      if (input_active || dirty_was_micro || micro_threshold_bytes == 0) {
+        _consecutive_small_pframes = 0;
+        _bitstream_micro_idle = false;
+        return;
+      }
+
+      // Once in bitstream micro-idle, probes run at 1-5 FPS so a tiny spinner accumulates a slightly
+      // larger delta per encoded frame. Use a 2x wake ceiling for hysteresis while still waking on the
+      // first substantial P-frame (scrolling, video playback, window switches).
+      const std::size_t wake_threshold_bytes = (micro_threshold_bytes <= (std::numeric_limits<std::size_t>::max() / 2)) ?
+                                                 (micro_threshold_bytes * 2) :
+                                                 micro_threshold_bytes;
+      const std::size_t effective_limit = _bitstream_micro_idle ? wake_threshold_bytes : micro_threshold_bytes;
+
+      if (bytes <= effective_limit) {
+        if (!_bitstream_micro_idle) {
+          ++_consecutive_small_pframes;
+          if (_consecutive_small_pframes >= kSmallPframeConfirmCount) {
+            _bitstream_micro_idle = true;
+          }
+        }
+      }
+      else {
+        const bool was_micro_idle = _bitstream_micro_idle;
+        _consecutive_small_pframes = 0;
+        _bitstream_micro_idle = false;
+        if (was_micro_idle) {
+          _last_active_time = now;
+          _recent_motion_frames.clear();
+          _recent_motion_frames.push_back(now);
+        }
+      }
+    }
+
+    [[nodiscard]] bool
+    is_micro_update_frame(float dirty_area_ratio, bool input_active) const noexcept {
+      if (input_active) {
+        return false;
+      }
+      if (dirty_area_ratio >= 0.0f && dirty_area_ratio <= _pacing.micro_dirty_area_threshold) {
+        return true;
+      }
+      return _bitstream_micro_idle;
+    }
+
+    [[nodiscard]] bool
+    should_throttle_real_frame(
+      std::chrono::steady_clock::time_point now,
+      float dirty_area_ratio,
+      bool input_active
+    ) const {
+      if (input_active) {
+        return false;
+      }
+      if (_pacing.deep_idle_timeout <= _pacing.active_timeout) {
+        return false;
+      }
+      if (!is_micro_update_frame(dirty_area_ratio, input_active)) {
+        return false;
+      }
+
+      const auto interval = micro_throttle_interval(now, dirty_area_ratio);
+      if (interval <= _pacing.active_timeout) {
+        return false;
+      }
+      if (!_last_frame_time) {
+        return false;
+      }
+
+      const auto elapsed = std::chrono::duration_cast<std::chrono::duration<double, std::milli>>(now - *_last_frame_time);
+      return elapsed < interval;
+    }
+
+    [[nodiscard]] bool
+    is_bitstream_micro_idle() const noexcept {
+      return _bitstream_micro_idle;
+    }
+
   private:
     [[nodiscard]] std::chrono::duration<double, std::milli>
     current_stage_timeout(std::chrono::steady_clock::time_point now) const {
@@ -144,11 +269,27 @@ namespace video {
       return _pacing.active_timeout;
     }
 
+    [[nodiscard]] std::chrono::duration<double, std::milli>
+    micro_throttle_interval(
+      std::chrono::steady_clock::time_point now,
+      float dirty_area_ratio
+    ) const {
+      const auto stage_timeout = current_stage_timeout(now);
+      const bool dirty_is_micro = (dirty_area_ratio >= 0.0f && dirty_area_ratio <= _pacing.micro_dirty_area_threshold);
+      if (!dirty_is_micro && _bitstream_micro_idle) {
+        const std::chrono::duration<double, std::milli> probe_cap { _pacing.micro_motion_probe_max };
+        return std::min(stage_timeout, probe_cap);
+      }
+      return stage_timeout;
+    }
+
     min_fps_pacing_t _pacing;
     std::optional<std::chrono::steady_clock::time_point> _last_frame_time;
     std::optional<std::chrono::steady_clock::time_point> _last_active_time;
     std::optional<std::chrono::steady_clock::time_point> _next_allowed_duplicate;
     std::deque<std::chrono::steady_clock::time_point> _recent_motion_frames;
+    std::size_t _consecutive_small_pframes { 0 };
+    bool _bitstream_micro_idle { false };
   };
 
   /**
@@ -162,12 +303,13 @@ namespace video {
     const std::chrono::duration<double, std::milli> &base_effective_frame_time,
     bool input_boost_active,
     int minimum_fps_target,
-    bool variable_refresh_rate = false
+    bool variable_refresh_rate = false,
+    bool has_deferred_micro_frame = false
   ) {
     if (input_boost_active || minimum_fps_target > 0) {
       return base_effective_frame_time;
     }
-    auto wait_time = std::max(base_effective_frame_time, pacer.next_wait_timeout(now));
+    auto wait_time = std::max(base_effective_frame_time, pacer.next_wait_timeout(now, has_deferred_micro_frame));
     if (variable_refresh_rate) {
       const auto vrr_cap = std::max(
         base_effective_frame_time,
