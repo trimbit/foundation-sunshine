@@ -40,7 +40,7 @@
           <button type="button" class="btn-close" aria-label="Close" @click="emit('clear-warning')"></button>
         </div>
 
-        <form @submit.prevent="emit('submit')">
+        <form @submit.prevent="handleSubmit">
           <!-- Moonlight-style Top Host Status & Quick Launch Panel -->
           <div
             class="play-hero-panel mb-4"
@@ -156,6 +156,79 @@
             </div>
           </div>
 
+          <!-- Section 0: Scene Presets & Full Backup -->
+          <div class="play-presets-bar mb-3">
+            <div class="play-presets-chips">
+              <span class="play-presets-label">{{ $t('play.scene_presets') }}</span>
+              <button
+                v-for="preset in BUILTIN_SCENE_PRESETS"
+                :key="preset.id"
+                type="button"
+                class="btn btn-sm btn-outline-secondary play-preset-chip"
+                :disabled="connecting"
+                @click="emit('apply-scene-preset', preset)"
+              >
+                {{ $t(preset.i18nKey) }}
+              </button>
+              <span
+                v-for="preset in customScenePresets"
+                :key="preset.id"
+                class="btn-group btn-group-sm"
+              >
+                <button
+                  type="button"
+                  class="btn btn-outline-primary play-preset-chip"
+                  :disabled="connecting"
+                  @click="emit('apply-scene-preset', preset)"
+                >
+                  {{ preset.name }}
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-outline-primary play-preset-del"
+                  :disabled="connecting"
+                  :aria-label="preset.name"
+                  @click="emit('delete-scene-preset', preset.id)"
+                >
+                  ×
+                </button>
+              </span>
+            </div>
+            <div class="play-presets-actions">
+              <button
+                type="button"
+                class="btn btn-sm btn-outline-secondary"
+                :disabled="connecting"
+                @click="onSaveScenePreset"
+              >
+                + {{ $t('play.preset_save_current') }}
+              </button>
+              <button
+                type="button"
+                class="btn btn-sm btn-outline-secondary"
+                :disabled="connecting"
+                @click="emit('export-full-backup')"
+              >
+                {{ $t('play.backup_export') }}
+              </button>
+              <button
+                type="button"
+                class="btn btn-sm btn-outline-secondary"
+                :disabled="connecting"
+                @click="triggerBackupImport"
+              >
+                {{ $t('play.backup_import') }}
+              </button>
+              <input
+                ref="backupFileInputRef"
+                type="file"
+                accept=".json,application/json"
+                class="d-none"
+                @change="onBackupFileSelected"
+              />
+            </div>
+          </div>
+
           <!-- Section 1: Video -->
           <div class="play-section-title">{{ $t('play.section_video') }}</div>
 
@@ -190,9 +263,35 @@
             <!-- FPS -->
             <div :class="serverConfig.capabilities.hidpiScale ? 'col-md-3' : 'col-md-4'">
               <label for="play-fps" class="form-label">{{ $t('play.fps') }}</label>
-              <select id="play-fps" class="form-select" v-model.number="form.fps" :disabled="connecting">
+              <select
+                id="play-fps"
+                class="form-select"
+                :value="customFpsMode ? 'custom' : form.fps"
+                :disabled="connecting"
+                @change="onFpsPresetChange"
+              >
                 <option v-for="fpsVal in FPS_OPTIONS" :key="fpsVal" :value="fpsVal">{{ fpsVal }} FPS</option>
+                <option value="custom">{{ $t('play.fps_custom') }}</option>
               </select>
+              <div v-if="customFpsMode" class="mt-2">
+                <div class="input-group input-group-sm">
+                  <input
+                    id="play-custom-fps"
+                    ref="customFpsInputRef"
+                    type="number"
+                    class="form-control"
+                    :min="FPS_MIN"
+                    :max="FPS_MAX"
+                    step="1"
+                    :aria-label="$t('play.custom_fps')"
+                    v-model.number="form.fps"
+                    :disabled="connecting"
+                    @blur="onCustomFpsBlur"
+                  />
+                  <span class="input-group-text">FPS</span>
+                </div>
+                <div class="form-text">{{ $t('play.custom_fps_range_hint', { min: FPS_MIN, max: FPS_MAX }) }}</div>
+              </div>
             </div>
 
             <!-- HiDPI Scale -->
@@ -248,8 +347,8 @@
                   <input
                     type="number"
                     class="form-control text-end"
-                    min="1"
-                    max="150"
+                    :min="BITRATE_MIN_MBPS"
+                    :max="BITRATE_MAX_MBPS"
                     step="1"
                     v-model.number="form.bitrateMbps"
                     :disabled="connecting"
@@ -261,8 +360,8 @@
                 id="play-bitrate"
                 type="range"
                 class="form-range"
-                min="1"
-                max="150"
+                :min="BITRATE_MIN_MBPS"
+                :max="BITRATE_MAX_MBPS"
                 step="1"
                 v-model.number="form.bitrateMbps"
                 :disabled="connecting"
@@ -270,8 +369,8 @@
               <div class="d-flex justify-content-between small text-muted">
                 <span>1 Mbps</span>
                 <span>50 Mbps</span>
-                <span>100 Mbps</span>
                 <span>150 Mbps</span>
+                <span>500 Mbps</span>
               </div>
             </div>
 
@@ -281,6 +380,7 @@
               <select id="play-codec" class="form-select" v-model="form.codec" :disabled="connecting">
                 <option value="auto">{{ $t('play.codec_auto') }}</option>
                 <option value="hevc" :disabled="!availableCodecs.includes('hevc')">HEVC (H.265)</option>
+                <option value="av1" :disabled="!availableCodecs.includes('av1')">AV1</option>
                 <option value="h264" :disabled="!availableCodecs.includes('h264')">H.264</option>
               </select>
             </div>
@@ -356,6 +456,21 @@
               <select id="play-scale-mode" class="form-select" v-model="form.scaleMode" :disabled="connecting">
                 <option value="fit">{{ $t('play.scale_fit') }}</option>
                 <option value="native">{{ $t('play.scale_native') }}</option>
+              </select>
+            </div>
+
+            <!-- Video Fit Mode (Aspect / Cover / Stretch) -->
+            <div class="col-md-4">
+              <label for="play-video-fit" class="form-label">{{ $t('play.video_fit_mode') }}</label>
+              <select
+                id="play-video-fit"
+                class="form-select"
+                v-model="form.videoFitMode"
+                :disabled="connecting || form.scaleMode === 'native'"
+              >
+                <option value="contain">{{ $t('play.video_fit_contain') }}</option>
+                <option value="cover">{{ $t('play.video_fit_cover') }}</option>
+                <option value="fill">{{ $t('play.video_fit_fill') }}</option>
               </select>
             </div>
           </div>
@@ -636,7 +751,7 @@
               type="button"
               class="btn btn-outline-secondary"
               :disabled="connecting || disconnectingAll"
-              @click="emit('reset-defaults')"
+              @click="handleResetDefaults"
               :title="$t('play.reset_defaults')"
             >
               {{ $t('play.reset_defaults') }}
@@ -658,20 +773,30 @@
 </template>
 
 <script setup>
-import { computed } from 'vue';
+import { computed, nextTick, ref, watch } from 'vue';
+import { useI18n } from 'vue-i18n';
 import { FolderUp, MonitorPlay, Play, Power, RefreshCw, SlidersHorizontal } from 'lucide-vue-next';
 import {
+  BITRATE_MAX_MBPS,
+  BITRATE_MIN_MBPS,
+  BUILTIN_SCENE_PRESETS,
+  FPS_MAX,
+  FPS_MIN,
   FPS_OPTIONS,
   HIDPI_SCALE_OPTIONS,
   RESOLUTION_PRESETS,
   SHARPNESS_PRESETS,
+  clampStreamFps,
 } from './play_settings.js';
+
+const { t } = useI18n();
 
 const props = defineProps({
   form: { type: Object, required: true },
   serverConfig: { type: Object, required: true },
   apps: { type: Array, required: true },
   availableCodecs: { type: Array, required: true },
+  customScenePresets: { type: Array, default: () => [] },
   windowResolution: { type: Object, required: true },
   logicalPreview: { type: Object, required: true },
   localCursorSupported: { type: Boolean, default: true },
@@ -690,11 +815,86 @@ const emit = defineEmits([
   'load-config',
   'toggle-file-drawer',
   'toggle-hud-customizer',
+  'apply-scene-preset',
+  'save-scene-preset',
+  'delete-scene-preset',
+  'export-full-backup',
+  'import-full-backup',
   'clear-error',
   'clear-warning',
 ]);
 
+const backupFileInputRef = ref(null);
+
+function onSaveScenePreset() {
+  const name = typeof window !== 'undefined' ? window.prompt(t('play.preset_save_prompt'), '') : '';
+  if (name && name.trim()) {
+    emit('save-scene-preset', name.trim());
+  }
+}
+
+function triggerBackupImport() {
+  if (backupFileInputRef.value) {
+    backupFileInputRef.value.value = '';
+    backupFileInputRef.value.click();
+  }
+}
+
+async function onBackupFileSelected(event) {
+  const file = event.target?.files?.[0];
+  if (!file) return;
+  try {
+    const text = await file.text();
+    emit('import-full-backup', text);
+  } catch (_) {
+    emit('import-full-backup', '');
+  }
+}
+
 const hasActiveSessions = computed(() => Number(props.serverConfig?.activeSessions || 0) > 0);
+const customFpsMode = ref(!FPS_OPTIONS.includes(Number(props.form.fps)));
+const customFpsInputRef = ref(null);
+
+watch(
+  () => props.form.fps,
+  (val) => {
+    const n = Number(val);
+    if (Number.isFinite(n) && n > 0 && !FPS_OPTIONS.includes(n)) {
+      customFpsMode.value = true;
+    }
+  }
+);
+
+function onFpsPresetChange(event) {
+  const value = event.target.value;
+  if (value === 'custom') {
+    customFpsMode.value = true;
+    props.form.fps = clampStreamFps(props.form.fps);
+    nextTick(() => {
+      customFpsInputRef.value?.focus();
+      customFpsInputRef.value?.select();
+    });
+    return;
+  }
+  customFpsMode.value = false;
+  props.form.fps = clampStreamFps(Number(value));
+}
+
+function onCustomFpsBlur() {
+  props.form.fps = clampStreamFps(props.form.fps);
+}
+
+function handleSubmit() {
+  if (customFpsMode.value) {
+    onCustomFpsBlur();
+  }
+  emit('submit');
+}
+
+function handleResetDefaults() {
+  customFpsMode.value = false;
+  emit('reset-defaults');
+}
 
 const hostDisplayName = computed(() => {
   const name = String(props.serverConfig?.hostName || '').trim();
@@ -740,6 +940,43 @@ const activeSessionBadges = computed(() => {
 <style scoped>
 .play-setup-container {
   max-width: 860px;
+}
+
+.play-presets-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--bs-border-color);
+  background: var(--bs-tertiary-bg);
+}
+
+.play-presets-chips,
+.play-presets-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.play-presets-label {
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: var(--bs-secondary-color);
+  margin-right: 2px;
+}
+
+.play-preset-chip {
+  font-size: 0.78rem;
+  padding: 2px 8px;
+}
+
+.play-preset-del {
+  font-size: 0.78rem;
+  padding: 2px 5px;
 }
 
 .play-hero-panel {

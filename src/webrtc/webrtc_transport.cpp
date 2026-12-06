@@ -26,6 +26,12 @@
 
 // lib includes
 #include <boost/asio/ip/address.hpp>
+#ifdef _WIN32
+  #ifndef WIN32_LEAN_AND_MEAN
+    #define WIN32_LEAN_AND_MEAN
+  #endif
+  #include <windows.h>
+#endif
 #include <nlohmann/json.hpp>
 #if defined(SUNSHINE_ENABLE_WEBRTC) && SUNSHINE_ENABLE_WEBRTC
 #include <rtc/rtc.hpp>
@@ -123,7 +129,7 @@ namespace webrtc {
         std::string client_key;
         std::string app_name;
         std::uint32_t launch_session_id = 0;
-        bool use_hevc = false;
+        video_codec_e video_codec = video_codec_e::h264;
         bool enable_mic = false;
         bool enable_clipboard = true;
         bool enable_abr = false;
@@ -152,7 +158,8 @@ namespace webrtc {
           rtx_cache_ {512, 30ms},
           enable_abr_ {cfg_.enable_abr} {
         auto built = create_video_rtp_packetizer(video_rtp_packetizer_config_t {
-          .use_hevc = cfg_.use_hevc,
+          .use_hevc = (cfg_.video_codec == video_codec_e::hevc),
+          .codec = cfg_.video_codec,
           .ssrc = cfg_.video_ssrc,
           .cname = cfg_.cname,
           .payload_type = cfg_.video_pt,
@@ -935,7 +942,7 @@ namespace webrtc {
               }
             }
           } else if (type == "set_bitrate") {
-            const int req_kbps = std::clamp(json_int_or(msg, "bitrateKbps", 0), 1000, 150000);
+            const int req_kbps = std::clamp(json_int_or(msg, "bitrateKbps", 0), 1000, 500000);
             if (auto ss = lock_stream_session()) {
               const bool ok = stream::session::set_session_bitrate(*ss, req_kbps, false);
               const int actual = stream::session::current_total_bitrate_kbps(*ss);
@@ -981,6 +988,42 @@ namespace webrtc {
                 {"index", idx},
               });
             }
+          } else if (type == "host_action") {
+            const auto action = json_string_or(msg, "action", "");
+            bool ok = false;
+#ifdef _WIN32
+            if (action == "wake_display") {
+              SetThreadExecutionState(ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
+              INPUT inp {};
+              inp.type = INPUT_MOUSE;
+              inp.mi.dwFlags = MOUSEEVENTF_MOVE;
+              SendInput(1, &inp, sizeof(INPUT));
+              ok = true;
+            } else if (action == "sleep_display") {
+              SendNotifyMessageW(HWND_BROADCAST, WM_SYSCOMMAND, SC_MONITORPOWER, static_cast<LPARAM>(2));
+              ok = true;
+            } else if (action == "lock") {
+              ok = LockWorkStation() != 0;
+            } else if (action == "sleep") {
+              std::thread([]() {
+                STARTUPINFOW si {};
+                si.cb = sizeof(si);
+                PROCESS_INFORMATION pi {};
+                wchar_t cmd[] = L"rundll32.exe powrprof.dll,SetSuspendState 0,1,0";
+                if (CreateProcessW(nullptr, cmd, nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+                  CloseHandle(pi.hThread);
+                  CloseHandle(pi.hProcess);
+                }
+              }).detach();
+              ok = true;
+            }
+#endif
+            BOOST_LOG(info) << "WebRTC ["sv << cfg_.session_id << "]: host_action="sv << action << " ok="sv << (ok ? "yes"sv : "no"sv);
+            send_control_json({
+              {"type", "host_action_result"},
+              {"action", action},
+              {"ok", ok},
+            });
           } else if (type == "set_host_cursor") {
             const bool current_cursor = std::atomic_ref<bool>(display_cursor).load(std::memory_order_relaxed);
             const bool show = msg.contains("enabled") ? json_bool_or(msg, "enabled", current_cursor) : !current_cursor;
@@ -1762,36 +1805,58 @@ namespace webrtc {
       return resp;
     }
 
+    const bool av1_allowed = (video::active_av1_mode >= 2) && (video_info.av1_pt >= 0);
     const bool hevc_allowed = (video::active_hevc_mode != 1) && (video_info.h265_pt >= 0);
+    const bool h264_allowed = (video_info.h264_pt >= 0);
     const auto req_codec = to_lower_ascii(req.codec);
-    bool use_hevc = false;
-    if (req_codec == "hevc" || req_codec == "h265") {
-      use_hevc = hevc_allowed;
-      if (!use_hevc && video_info.h264_pt < 0) {
+    video_codec_e selected_codec = video_codec_e::h264;
+    if (req_codec == "av1") {
+      if (av1_allowed) {
+        selected_codec = video_codec_e::av1;
+      } else if (hevc_allowed) {
+        selected_codec = video_codec_e::hevc;
+      } else if (h264_allowed) {
+        selected_codec = video_codec_e::h264;
+      } else {
         resp.status_code = 400;
-        resp.error = "Requested HEVC codec is unavailable and browser did not offer H.264";
+        resp.error = "Requested AV1 codec is unavailable and browser offered no compatible fallback";
+        return resp;
+      }
+    } else if (req_codec == "hevc" || req_codec == "h265") {
+      if (hevc_allowed) {
+        selected_codec = video_codec_e::hevc;
+      } else if (h264_allowed) {
+        selected_codec = video_codec_e::h264;
+      } else if (av1_allowed) {
+        selected_codec = video_codec_e::av1;
+      } else {
+        resp.status_code = 400;
+        resp.error = "Requested HEVC codec is unavailable and browser did not offer H.264/AV1";
         return resp;
       }
     } else if (req_codec == "h264") {
-      use_hevc = false;
-      if (video_info.h264_pt < 0) {
-        if (hevc_allowed) {
-          use_hevc = true;
-        } else {
-          resp.status_code = 400;
-          resp.error = "Browser SDP offer did not include H.264";
-          return resp;
-        }
-      }
-    } else {
-      // "auto": prefer HEVC if browser & host support it, else H.264
-      if (hevc_allowed) {
-        use_hevc = true;
-      } else if (video_info.h264_pt >= 0) {
-        use_hevc = false;
+      if (h264_allowed) {
+        selected_codec = video_codec_e::h264;
+      } else if (hevc_allowed) {
+        selected_codec = video_codec_e::hevc;
+      } else if (av1_allowed) {
+        selected_codec = video_codec_e::av1;
       } else {
         resp.status_code = 400;
-        resp.error = "No compatible video codec (H.265/H.264) in SDP offer";
+        resp.error = "Browser SDP offer did not include H.264";
+        return resp;
+      }
+    } else {
+      // "auto": prefer HEVC (broadest hardware low-latency decode), then AV1, then H.264
+      if (hevc_allowed) {
+        selected_codec = video_codec_e::hevc;
+      } else if (av1_allowed) {
+        selected_codec = video_codec_e::av1;
+      } else if (h264_allowed) {
+        selected_codec = video_codec_e::h264;
+      } else {
+        resp.status_code = 400;
+        resp.error = "No compatible video codec (H.265/AV1/H.264) in SDP offer";
         return resp;
       }
     }
@@ -1799,7 +1864,7 @@ namespace webrtc {
     int width = std::clamp(req.width, 320, 7680) & ~1;
     int height = std::clamp(req.height, 240, 4320) & ~1;
     const int fps = std::clamp(req.fps, 15, 240);
-    const int bitrate_kbps = std::clamp(req.bitrate_kbps, kMinBitrateKbps, 150000);
+    const int bitrate_kbps = std::clamp(req.bitrate_kbps, kMinBitrateKbps, 500000);
     const double scale = (req.scale >= 1.0 && req.scale <= 2.0) ? req.scale : 1.0;
     const int packetsize = (req.packetsize >= 512 && req.packetsize <= 1392) ? req.packetsize : kDefaultPacketsize;
 
@@ -1925,11 +1990,21 @@ namespace webrtc {
     const std::uint32_t video_rtx_ssrc = (video_ssrc + 1u) | 1u;
     const std::uint32_t audio_ssrc = (video_rtx_ssrc + 1u) | 1u;
 
-    const std::uint8_t video_pt = static_cast<std::uint8_t>(use_hevc ? video_info.h265_pt : video_info.h264_pt);
-    const int rtx_pt_raw = use_hevc ? video_info.h265_rtx_pt : video_info.h264_rtx_pt;
+    const std::uint8_t video_pt = static_cast<std::uint8_t>(
+      selected_codec == video_codec_e::av1 ? video_info.av1_pt :
+      selected_codec == video_codec_e::hevc ? video_info.h265_pt :
+      video_info.h264_pt
+    );
+    const int rtx_pt_raw =
+      selected_codec == video_codec_e::av1 ? video_info.av1_rtx_pt :
+      selected_codec == video_codec_e::hevc ? video_info.h265_rtx_pt :
+      video_info.h264_rtx_pt;
     const bool rtx_negotiated = (rtx_pt_raw >= 0);
     const std::uint8_t video_rtx_pt = rtx_negotiated ? static_cast<std::uint8_t>(rtx_pt_raw) : 0u;
-    const bool remb_negotiated = use_hevc ? video_info.h265_remb : video_info.h264_remb;
+    const bool remb_negotiated =
+      selected_codec == video_codec_e::av1 ? video_info.av1_remb :
+      selected_codec == video_codec_e::hevc ? video_info.h265_remb :
+      video_info.h264_remb;
 
     const bool has_opus = audio_info.present && audio_info.opus_pt >= 0;
     const bool enable_mic_track = has_opus &&
@@ -1943,7 +2018,13 @@ namespace webrtc {
       pc = std::make_shared<rtc::PeerConnection>(rtc_cfg);
 
       rtc::Description::Video video_desc(video_info.mid, rtc::Description::Direction::SendOnly);
-      if (use_hevc) {
+      if (selected_codec == video_codec_e::av1) {
+        if (video_info.av1_fmtp.empty()) {
+          video_desc.addAV1Codec(video_pt);
+        } else {
+          video_desc.addAV1Codec(video_pt, video_info.av1_fmtp);
+        }
+      } else if (selected_codec == video_codec_e::hevc) {
         video_desc.addH265Codec(video_pt, std::string(kHevcFmtp));
       } else {
         const std::string fmtp = video_info.h264_fmtp.empty() ?
@@ -2026,7 +2107,9 @@ namespace webrtc {
     stream_cfg.monitor.slicesPerFrame = 1;
     stream_cfg.monitor.numRefFrames = 1;
     stream_cfg.monitor.encoderCscMode = req.full_range ? 0x3 : 0x2;  // BT.709 full vs limited range
-    stream_cfg.monitor.videoFormat = use_hevc ? 1 : 0;
+    stream_cfg.monitor.videoFormat =
+      (selected_codec == video_codec_e::av1) ? 2 :
+      (selected_codec == video_codec_e::hevc ? 1 : 0);
     stream_cfg.monitor.dynamicRange = 0;
     stream_cfg.monitor.chromaSamplingType = 0;
     stream_cfg.monitor.enableIntraRefresh = 0;
@@ -2048,7 +2131,7 @@ namespace webrtc {
     sink_cfg.client_key = "webrtc-" + session_id;
     sink_cfg.app_name = resolved_app_name;
     sink_cfg.launch_session_id = launch_session_id;
-    sink_cfg.use_hevc = use_hevc;
+    sink_cfg.video_codec = selected_codec;
     sink_cfg.enable_mic = enable_mic_track;
     sink_cfg.enable_clipboard = req.enable_clipboard;
     sink_cfg.enable_abr = req.enable_abr;
@@ -2260,7 +2343,7 @@ namespace webrtc {
     resp.sdp = local_desc->generateSdp();
     resp.type = "answer";
     resp.negotiated = negotiated_params_t {
-      .codec = use_hevc ? "hevc" : "h264",
+      .codec = (selected_codec == video_codec_e::av1) ? "av1" : (selected_codec == video_codec_e::hevc ? "hevc" : "h264"),
       .width = width,
       .height = height,
       .fps = fps,
@@ -2278,7 +2361,8 @@ namespace webrtc {
 
     BOOST_LOG(info) << "WebRTC ["sv << session_id << "]: session started codec="sv << resp.negotiated.codec
                     << " (pt="sv << static_cast<int>(video_pt)
-                    << ", offered=["sv << video_info.offered_codecs << "], hevc_mode="sv << video::active_hevc_mode << ")"sv
+                    << ", offered=["sv << video_info.offered_codecs << "], hevc_mode="sv << video::active_hevc_mode
+                    << ", av1_mode="sv << video::active_av1_mode << ")"sv
                     << " "sv << width << 'x' << height << '@' << fps
                     << " bitrate="sv << bitrate_kbps << "Kbps (video="sv << stream_cfg.monitor.bitrate << "Kbps)"sv
                     << " audio="sv << audio_cfg.bitrate_kbps << "Kbps/"sv << audio_cfg.packet_duration_ms << "ms/"sv

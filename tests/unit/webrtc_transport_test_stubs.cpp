@@ -29,6 +29,7 @@ thread_pool_util::ThreadPool task_pool { 2 };
 
 namespace video {
   int active_hevc_mode = 0;
+  int active_av1_mode = 0;
 }  // namespace video
 
 namespace mail {
