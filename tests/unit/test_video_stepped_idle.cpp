@@ -180,3 +180,109 @@ TEST(DuplicateFramePacerTest, VrrModeRespects500msKeepaliveDuringDeepIdle) {
     static_cast<double>(video::vrr_idle_keepalive.count()),
     0.1);
 }
+
+TEST(DuplicateFramePacerTest, HighRateSmallDirtySpinnerThrottlesWhenInputIdleAndWakesInstantly) {
+  using namespace std::chrono;
+  const auto pacing = video::compute_min_fps_pacing(0.0, 60);
+  video::duplicate_frame_pacer_t pacer { pacing };
+
+  const auto t0 = steady_clock::time_point {};
+  pacer.on_frame_encoded(t0, true, true);
+
+  int encoded_stage1 = 0;
+  int encoded_stage2 = 0;
+  for (int ms = 16; ms <= 15000; ms += 16) {
+    const auto now = t0 + milliseconds(ms);
+    constexpr float spinner_dirty = 0.0005f;
+    if (!pacer.should_throttle_real_frame(now, spinner_dirty, false)) {
+      const bool counts = !pacer.is_micro_update_frame(spinner_dirty, false);
+      pacer.on_frame_encoded(now, true, counts);
+      if (ms > 2000 && ms <= 10000) {
+        ++encoded_stage1;
+      }
+      else if (ms > 10000) {
+        ++encoded_stage2;
+      }
+    }
+  }
+
+  EXPECT_LE(encoded_stage1, 45);
+  EXPECT_GE(encoded_stage1, 35);
+  EXPECT_LE(encoded_stage2, 3);
+
+  const auto t_idle = t0 + milliseconds(15016);
+  EXPECT_FALSE(pacer.should_throttle_real_frame(t_idle, 0.25f, false));
+  EXPECT_FALSE(pacer.should_throttle_real_frame(t_idle, 0.0005f, true));
+}
+
+TEST(DuplicateFramePacerTest, FullSurfaceTinyPframeSpinnerThrottlesAndWakesOnLargePframe) {
+  using namespace std::chrono;
+  const auto pacing = video::compute_min_fps_pacing(0.0, 60);
+  video::duplicate_frame_pacer_t pacer { pacing };
+  const auto threshold = video::compute_micro_pframe_byte_threshold(1422, 830, 4000, 60.0);
+  EXPECT_GE(threshold, 512u);
+  EXPECT_LE(threshold, 1000u);
+
+  const auto t0 = steady_clock::time_point {};
+  pacer.on_frame_encoded(t0, true, true);
+
+  int encoded_stage2 = 0;
+  for (int ms = 16; ms <= 15000; ms += 16) {
+    const auto now = t0 + milliseconds(ms);
+    if (!pacer.should_throttle_real_frame(now, 1.0f, false)) {
+      const bool counts = !pacer.is_micro_update_frame(1.0f, false);
+      pacer.on_frame_encoded(now, true, counts);
+      pacer.on_encoded_pframe_size(now, 350, threshold, false, false);
+      if (ms > 10500) {
+        ++encoded_stage2;
+      }
+    }
+  }
+
+  EXPECT_TRUE(pacer.is_bitstream_micro_idle());
+  EXPECT_LE(encoded_stage2, 6);
+  EXPECT_GE(encoded_stage2, 3);
+
+  const auto t_big = t0 + milliseconds(16000);
+  pacer.on_encoded_pframe_size(t_big, 12000, threshold, false, false);
+  EXPECT_FALSE(pacer.is_bitstream_micro_idle());
+  EXPECT_FALSE(pacer.should_throttle_real_frame(t_big + milliseconds(16), 1.0f, false));
+}
+
+TEST(DuplicateFramePacerTest, HighRefreshLowBitrateThresholdCoversMicroMotion) {
+  const auto threshold_1440p_144hz_5m = video::compute_micro_pframe_byte_threshold(2560, 1440, 5000, 144.0);
+  EXPECT_GE(threshold_1440p_144hz_5m, 1800u);
+  EXPECT_LE(threshold_1440p_144hz_5m, 2300u);
+
+  const auto threshold_1440p_144hz_1m = video::compute_micro_pframe_byte_threshold(2560, 1440, 1000, 144.0);
+  EXPECT_EQ(threshold_1440p_144hz_1m, 512u);
+}
+
+TEST(DuplicateFramePacerTest, BitstreamMicroIdleHysteresisAvoidsBounceAndWakesOnLargeFrame) {
+  using namespace std::chrono;
+  const auto pacing = video::compute_min_fps_pacing(0.0, 144);
+  video::duplicate_frame_pacer_t pacer { pacing };
+  const auto threshold = video::compute_micro_pframe_byte_threshold(2560, 1440, 5000, 144.0);
+
+  const auto t0 = steady_clock::time_point {};
+  pacer.on_frame_encoded(t0, true, true);
+
+  for (int i = 1; i <= 8; ++i) {
+    const auto now = t0 + milliseconds(i * 10);
+    pacer.on_frame_encoded(now, true, !pacer.is_micro_update_frame(1.0f, false));
+    pacer.on_encoded_pframe_size(now, 1400, threshold, false, false);
+  }
+  EXPECT_TRUE(pacer.is_bitstream_micro_idle());
+
+  const auto t_probe = t0 + milliseconds(12000);
+  pacer.on_frame_encoded(t_probe, true, false);
+  pacer.on_encoded_pframe_size(t_probe, threshold + threshold / 2, threshold, false, false);
+  EXPECT_TRUE(pacer.is_bitstream_micro_idle());
+  EXPECT_TRUE(pacer.should_throttle_real_frame(t_probe + milliseconds(50), 1.0f, false));
+
+  const auto t_wake = t_probe + milliseconds(1000);
+  pacer.on_frame_encoded(t_wake, true, false);
+  pacer.on_encoded_pframe_size(t_wake, threshold * 2 + 100, threshold, false, false);
+  EXPECT_FALSE(pacer.is_bitstream_micro_idle());
+  EXPECT_FALSE(pacer.should_throttle_real_frame(t_wake + milliseconds(10), 1.0f, false));
+}

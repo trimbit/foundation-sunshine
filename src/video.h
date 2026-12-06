@@ -452,6 +452,24 @@ namespace video {
   };
 
   struct encode_session_t {
+    encode_session_t() = default;
+    encode_session_t(encode_session_t &&other) noexcept:
+        perf_session_id(other.perf_session_id),
+        bitrate_budget(std::move(other.bitrate_budget)),
+        last_pframe_seq(other.last_pframe_seq.load(std::memory_order_relaxed)),
+        last_pframe_bytes(other.last_pframe_bytes.load(std::memory_order_relaxed)) {}
+
+    encode_session_t &
+    operator=(encode_session_t &&other) noexcept {
+      if (this != &other) {
+        perf_session_id = other.perf_session_id;
+        bitrate_budget = std::move(other.bitrate_budget);
+        last_pframe_seq.store(other.last_pframe_seq.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        last_pframe_bytes.store(other.last_pframe_bytes.load(std::memory_order_relaxed), std::memory_order_relaxed);
+      }
+      return *this;
+    }
+
     virtual ~encode_session_t() = default;
 
     std::uint32_t perf_session_id = 0;
@@ -489,6 +507,17 @@ namespace video {
     fec_percentage() const {
       return bitrate_budget ? bitrate_budget->applied().fec_percentage : 0;
     }
+
+    void
+    record_encoded_packet(std::size_t bytes, bool is_idr) noexcept {
+      if (!is_idr && bytes > 0) {
+        last_pframe_bytes.store(bytes, std::memory_order_relaxed);
+        last_pframe_seq.fetch_add(1, std::memory_order_release);
+      }
+    }
+
+    std::atomic<std::uint64_t> last_pframe_seq { 0 };
+    std::atomic<std::size_t> last_pframe_bytes { 0 };
   };
 
   // encoders
