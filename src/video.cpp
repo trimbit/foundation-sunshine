@@ -73,6 +73,19 @@ using namespace std::literals;
 namespace video {
 
   namespace {
+    std::optional<double>
+    seconds_since_last_local_input() noexcept {
+#ifdef _WIN32
+      LASTINPUTINFO lii {};
+      lii.cbSize = sizeof(LASTINPUTINFO);
+      if (GetLastInputInfo(&lii)) {
+        const std::uint32_t elapsed_ms = static_cast<std::uint32_t>(GetTickCount()) - lii.dwTime;
+        return static_cast<double>(elapsed_ms) / 1000.0;
+      }
+#endif
+      return std::nullopt;
+    }
+
     std::mutex hdr_pipeline_status_mutex;
     std::map<std::uint64_t, hdr_pipeline_status_t> hdr_pipeline_statuses;
     std::map<std::uint64_t, std::shared_ptr<nr_change_signal_t>> hdr_pipeline_nr_signals;
@@ -2640,6 +2653,7 @@ namespace video {
 
       if (packet->is_idr()) packet->replacements = session.replacements;
       packet->channel_data = channel_data;
+      session.record_encoded_packet(packet->data_size(), packet->is_idr());
       perf::record_encoded_frame(session.perf_session_id);
       packets->raise(std::move(packet));
     }
@@ -2701,6 +2715,7 @@ namespace video {
       encoded_trace->packet_ready = std::chrono::steady_clock::now();
       packet->pipeline_trace = std::move(encoded_trace);
     }
+    session.record_encoded_packet(packet->data_size(), packet->is_idr());
     perf::record_encoded_frame(session.perf_session_id);
     packets->raise(std::move(packet));
 
@@ -2749,6 +2764,7 @@ namespace video {
       encoded_trace->packet_ready = std::chrono::steady_clock::now();
       packet->pipeline_trace = std::move(encoded_trace);
     }
+    session.record_encoded_packet(packet->data_size(), packet->is_idr());
     perf::record_encoded_frame(session.perf_session_id);
     packets->raise(std::move(packet));
 
@@ -3753,9 +3769,8 @@ namespace video {
     const int frame_rate_x100 = (config.frameRateNum > 0 && config.frameRateDen > 0) ?
                                   static_cast<int>(std::lround(100.0 * config.frameRateNum / config.frameRateDen)) :
                                   config.framerate * 100;
-    duplicate_frame_pacer_t stepped_idle_pacer {
-      compute_min_fps_pacing(config::video.minimum_fps_target, config.framerate, frame_rate_x100)
-    };
+    const auto stepped_idle_pacing = compute_min_fps_pacing(config::video.minimum_fps_target, config.framerate, frame_rate_x100);
+    duplicate_frame_pacer_t stepped_idle_pacer { stepped_idle_pacing };
 
     const auto input_activity_boost_policy = make_input_activity_boost_policy({
       config::video.variable_refresh_rate,
@@ -3783,13 +3798,58 @@ namespace video {
     auto dynamic_param_events_ptr = dynamic_param_events.value_or(mail::man->event<dynamic_param_t>(mail::dynamic_param_change));
     auto input_activity_event = mail->event<std::chrono::steady_clock::time_point>(mail::input_activity);
     auto input_boost_until = std::chrono::steady_clock::time_point::min();
+    std::optional<std::chrono::steady_clock::time_point> last_remote_input_time;
 
     auto consume_input_activity = [&]() {
       while (input_activity_event->peek()) {
         if (auto activity = input_activity_event->pop(0ms)) {
           input_boost_until = std::max(input_boost_until, *activity + input_activity_boost_window);
+          if (!last_remote_input_time || *activity > *last_remote_input_time) {
+            last_remote_input_time = *activity;
+          }
         }
       }
+    };
+
+    auto is_user_input_active = [&](std::chrono::steady_clock::time_point now, bool boost_active) -> bool {
+      if (boost_active) {
+        return true;
+      }
+      if (last_remote_input_time && now >= *last_remote_input_time &&
+          (now - *last_remote_input_time) < stepped_idle_pacing.input_active_hold) {
+        return true;
+      }
+      if (auto local_sec = seconds_since_last_local_input()) {
+        const double hold_sec = static_cast<double>(stepped_idle_pacing.input_active_hold.count()) / 1000.0;
+        if (*local_sec < hold_sec) {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    std::uint64_t seen_pframe_seq = session->last_pframe_seq.load(std::memory_order_acquire);
+    bool last_encoded_was_real = false;
+
+    auto sync_pframe_feedback = [&](std::chrono::steady_clock::time_point now, bool input_active) {
+      const auto seq = session->last_pframe_seq.load(std::memory_order_acquire);
+      if (seq == seen_pframe_seq) {
+        return;
+      }
+      seen_pframe_seq = seq;
+      if (!last_encoded_was_real) {
+        return;
+      }
+      const auto bytes = session->last_pframe_bytes.load(std::memory_order_relaxed);
+      const int active_bitrate_kbps = session->bitrate_budget ?
+                                        session->bitrate_budget->applied().encoder_kbps :
+                                        config.bitrate;
+      const auto threshold = compute_micro_pframe_byte_threshold(
+        config.width,
+        config.height,
+        active_bitrate_kbps,
+        stepped_idle_pacing.target_fps);
+      stepped_idle_pacer.on_encoded_pframe_size(now, bytes, threshold, input_active, false);
     };
 
     using image_pop_result_t = decltype(images->pop(0ms));
@@ -3863,6 +3923,7 @@ namespace video {
     }
 
     auto last_encode_time = std::chrono::steady_clock::now();
+    image_pop_result_t deferred_micro_frame;
     // A frame that takes this long is a hang worth a report (crash/crash.h); the wait for the next capture is bounded by the frame time
     crash::watched_thread_t crash_watch("video-encode", 15000);
 
@@ -3876,6 +3937,7 @@ namespace video {
       // If we have to reinit before we have received any captured frames, we will encode
       // the blank dummy frame just to let Moonlight know that we're alive.
       if (shutdown_event->peek() || !images->running() || (reinit_event.peek() && frame_nr > 1)) {
+        deferred_micro_frame.reset();
         break;
       }
 
@@ -3926,6 +3988,9 @@ namespace video {
       std::optional<encoder_rebuild_context_t> rebuild_context;
       if (current_img) rebuild_context.emplace(*disp, encoder, config, *current_img);
       const bool session_rebuilt = apply_pending_bitrate(session, rebuild_context ? &*rebuild_context : nullptr, &nr_change_event);
+      if (session_rebuilt) {
+        seen_pframe_seq = session->last_pframe_seq.load(std::memory_order_acquire);
+      }
       const auto preconverted_image = session_rebuilt ? current_img : std::shared_ptr<platf::img_t> {};
 
       if (requested_idr_frame) {
@@ -3933,6 +3998,7 @@ namespace video {
       }
 
       if (collect_amf_outputs(*session, packets, channel_data)) {
+        deferred_micro_frame.reset();
         if (backend_failure_handler) backend_failure_handler();
         break;
       }
@@ -3940,6 +4006,8 @@ namespace video {
       consume_input_activity();
       const auto loop_now = std::chrono::steady_clock::now();
       auto input_boost_active = input_activity_boost_policy.useful && loop_now < input_boost_until;
+      bool input_active = is_user_input_active(loop_now, input_boost_active);
+      sync_pframe_feedback(loop_now, input_active);
       auto effective_frame_time = effective_stepped_idle_wait_time(
         stepped_idle_pacer,
         loop_now,
@@ -3950,53 +4018,98 @@ namespace video {
           config::video.minimum_fps_target),
         input_boost_active,
         config::video.minimum_fps_target,
-        config::video.variable_refresh_rate);
+        config::video.variable_refresh_rate,
+        static_cast<bool>(deferred_micro_frame));
 
       std::optional<std::chrono::steady_clock::time_point> frame_timestamp;
       std::optional<platf::frame_pipeline_trace_t> pipeline_trace;
       bool has_new_frame = false;
       bool replayed_frame = false;
       bool frame_preconverted = false;
+      bool counts_as_active_motion = true;
 
-      // Encode at a minimum FPS to avoid image quality issues with static content
-      // When variable_refresh_rate is enabled, only encode when we have a new frame
+      auto convert_popped_frame = [&](auto &frame) -> bool {
+        auto &img = frame->image;
+        frame_preconverted = preconverted_image && img == preconverted_image;
+        replayed_frame = frame->is_replay;
+        if (!frame->is_replay) {
+          frame_timestamp = img->frame_timestamp;
+          pipeline_trace = img->pipeline_trace.value_or(platf::frame_pipeline_trace_t {});
+          if (!pipeline_trace->capture_ready) {
+            pipeline_trace->capture_ready = frame_timestamp;
+          }
+          pipeline_trace->convert_begin = std::chrono::steady_clock::now();
+        }
+        if (!frame_preconverted && session->convert(*img)) {
+          BOOST_LOG(error) << "Could not convert image"sv;
+          if (backend_failure_handler) {
+            backend_failure_handler();
+          }
+          return false;
+        }
+        if (needs_bitrate_rebuild) current_img = img;
+        if (pipeline_trace) {
+          pipeline_trace->convert_end = std::chrono::steady_clock::now();
+        }
+        has_new_frame = true;
+        return true;
+      };
+
+      // Encode at a minimum FPS to avoid image quality issues with static content,
+      // while throttling idle micro-updates (e.g. a small sidebar spinner) when user input is idle.
       if (!requested_idr_frame || images->peek()) {
         if (auto frame = pop_image_interruptible(effective_frame_time, input_activity_boost_policy.useful && !input_boost_active)) {
-          auto &img = frame->image;
-          frame_preconverted = preconverted_image && img == preconverted_image;
-          replayed_frame = frame->is_replay;
-          if (!frame->is_replay) {
-            frame_timestamp = img->frame_timestamp;
-            pipeline_trace = img->pipeline_trace.value_or(platf::frame_pipeline_trace_t {});
-            if (!pipeline_trace->capture_ready) {
-              pipeline_trace->capture_ready = frame_timestamp;
-            }
-            pipeline_trace->convert_begin = std::chrono::steady_clock::now();
+          const auto pop_now = std::chrono::steady_clock::now();
+          consume_input_activity();
+          input_boost_active = input_activity_boost_policy.useful && pop_now < input_boost_until;
+          input_active = is_user_input_active(pop_now, input_boost_active);
+          sync_pframe_feedback(pop_now, input_active);
+
+          if (!requested_idr_frame && !frame->is_replay && config::video.minimum_fps_target == 0 &&
+              stepped_idle_pacer.should_throttle_real_frame(pop_now, -1.0f, input_active)) {
+            deferred_micro_frame = std::move(frame);
+            continue;
           }
-          if (!frame_preconverted && session->convert(*img)) {
-            BOOST_LOG(error) << "Could not convert image"sv;
-            if (backend_failure_handler) {
-              backend_failure_handler();
-            }
+
+          deferred_micro_frame.reset();
+          counts_as_active_motion = !frame->is_replay &&
+                                    !stepped_idle_pacer.is_micro_update_frame(-1.0f, input_active);
+          if (!convert_popped_frame(frame)) {
             // Don't exit permanently — break to let the outer reinit loop handle recovery
             break;
           }
-          if (needs_bitrate_rebuild) current_img = img;
-          if (pipeline_trace) {
-            pipeline_trace->convert_end = std::chrono::steady_clock::now();
-          }
-          has_new_frame = true;
         }
         else if (!images->running()) {
+          deferred_micro_frame.reset();
+          break;
+        }
+        else if (deferred_micro_frame) {
+          auto flush_frame = std::move(deferred_micro_frame);
+          deferred_micro_frame.reset();
+          counts_as_active_motion = false;
+          if (!convert_popped_frame(flush_frame)) {
+            break;
+          }
+        }
+      }
+      else if (deferred_micro_frame) {
+        auto flush_frame = std::move(deferred_micro_frame);
+        deferred_micro_frame.reset();
+        counts_as_active_motion = false;
+        if (!convert_popped_frame(flush_frame)) {
           break;
         }
       }
 
       if (amf_output_failed) {
+        deferred_micro_frame.reset();
         if (backend_failure_handler) backend_failure_handler();
         break;
       }
-      if (shutdown_event->peek() || (reinit_event.peek() && frame_nr > 1)) break;
+      if (shutdown_event->peek() || (reinit_event.peek() && frame_nr > 1)) {
+        deferred_micro_frame.reset();
+        break;
+      }
       if (!has_new_frame && !requested_idr_frame &&
           (idr_events->peek() || dynamic_param_events_ptr->peek())) {
         continue;
@@ -4027,7 +4140,9 @@ namespace video {
         continue;
       }
 
+      last_encoded_was_real = has_new_frame && !replayed_frame;
       if (encode(frame_nr++, session, packets, channel_data, frame_timestamp, std::move(pipeline_trace))) {
+        deferred_micro_frame.reset();
         BOOST_LOG(error) << "Could not encode video packet"sv;
         if (backend_failure_handler) {
           backend_failure_handler();
@@ -4038,7 +4153,7 @@ namespace video {
 
       session->request_normal_frame();
       last_encode_time = std::chrono::steady_clock::now();
-      stepped_idle_pacer.on_frame_encoded(last_encode_time, has_new_frame && !replayed_frame);
+      stepped_idle_pacer.on_frame_encoded(last_encode_time, last_encoded_was_real, counts_as_active_motion);
       perf::record_encode_submission(config.perf_session_id, !has_new_frame || replayed_frame);
     }
   }
