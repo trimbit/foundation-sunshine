@@ -14,7 +14,8 @@ $ErrorActionPreference = "Stop"
 $InnoAppId = "{B16E5C0D-7B8A-4E3B-9F1A-2D4C6E8F0A1B}_is1"
 $BackupDirName = ".lumen-patch-backup"
 $SelfUninstallerName = "uninstall-lumen-patch.bat"
-$ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$ScriptPath = $PSCommandPath
+$ScriptDir = Split-Path -Parent $ScriptPath
 
 function Pause-IfInteractive {
   if (-not $NoPause) {
@@ -144,7 +145,7 @@ function Ensure-ElevationIfNeeded([string]$TargetDir) {
     $argList = @(
       "-NoProfile",
       "-ExecutionPolicy", "Bypass",
-      "-File", "`"$($MyInvocation.MyCommand.Path)`"",
+      "-File", "`"$ScriptPath`"",
       "-Action", $Action,
       "-InstallDir", "`"$TargetDir`""
     )
@@ -214,7 +215,7 @@ function Show-Status([string]$TargetDir, [string]$DisplayVersion) {
     Write-Host "Installed Foundation version / 已安装版本: $DisplayVersion"
   }
   if (Test-Path $stateFile) {
-    $st = Get-Content -Raw -Path $stateFile | ConvertFrom-Json
+    $st = Get-Content -Raw -Encoding UTF8 -Path $stateFile | ConvertFrom-Json
     Write-Host "Lumen patch status / 补丁状态: INSTALLED / 已安装 ($($st.release_tag))" -ForegroundColor Green
     Write-Host "  Upstream base / 基线版本: $($st.upstream_tag)"
     Write-Host "  Patched at / 安装时间: $($st.installed_at)"
@@ -238,7 +239,7 @@ function Invoke-PatchInstall([string]$TargetDir, [string]$DisplayVersion) {
 
   $manifest = $null
   if (Test-Path $manifestPath) {
-    $manifest = Get-Content -Raw -Path $manifestPath | ConvertFrom-Json
+    $manifest = Get-Content -Raw -Encoding UTF8 -Path $manifestPath | ConvertFrom-Json
     if ($manifest.sunshine_exe_sha256) {
       $actualHash = Get-FileSha256 $patchExe
       if ($actualHash -ne $manifest.sunshine_exe_sha256.ToLowerInvariant()) {
@@ -283,7 +284,7 @@ function Invoke-PatchInstall([string]$TargetDir, [string]$DisplayVersion) {
   $prevPatchedHash = ""
   if (Test-Path $stateFile) {
     try {
-      $prevState = Get-Content -Raw -Path $stateFile | ConvertFrom-Json
+      $prevState = Get-Content -Raw -Encoding UTF8 -Path $stateFile | ConvertFrom-Json
       if ($prevState.patched_sha256) {
         $prevPatchedHash = ([string]$prevState.patched_sha256).ToLowerInvariant()
       }
@@ -318,7 +319,7 @@ function Invoke-PatchInstall([string]$TargetDir, [string]$DisplayVersion) {
     # Save copy of patcher + standalone uninstaller inside install dir so users can
     # revert even after deleting the extracted zip folder.
     $installedPs1 = Join-Path $backupDir "lumen-patch.ps1"
-    Copy-Item -Force -Path $MyInvocation.MyCommand.Path -Destination $installedPs1
+    Copy-Item -Force -Path $ScriptPath -Destination $installedPs1
     $uninstBat = @"
 @echo off
 chcp 65001 >nul
