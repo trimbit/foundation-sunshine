@@ -41,6 +41,14 @@ namespace confighttp::web_files {
     ensure_configured_default_dir_seeded() {
       std::lock_guard<std::mutex> lock(g_config_update_mutex);
       auto &svc = ::web_files::default_service();
+      const bool allow_home = config::stream.web_files_allow_home;
+      const auto desired_root = ::web_files::default_root_dir(allow_home);
+      if (svc.root_dir() != desired_root) {
+        svc.set_root_dir(
+          desired_root,
+          allow_home ? std::string(::web_files::DEFAULT_SUBDIR) : std::string {}
+        );
+      }
       if (!svc.has_extra_blocked_paths_provider()) {
         svc.set_extra_blocked_paths_provider(host_blocked_paths);
       }

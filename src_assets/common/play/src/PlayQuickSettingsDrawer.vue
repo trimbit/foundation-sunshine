@@ -199,7 +199,7 @@
 
       <!-- Mobile Portrait Split Layout Toggle -->
       <div class="play-drawer-section play-drawer-section-last">
-        <div class="play-drawer-row mb-1">
+        <div class="play-drawer-row">
           <span>{{ $t('play.portrait_split_layout') }}</span>
           <button
             type="button"
@@ -210,7 +210,6 @@
             {{ form.portraitSplitLayout ? $t('play.custom_enabled') : $t('play.custom_disabled') }}
           </button>
         </div>
-        <div class="play-drawer-hint">{{ $t('play.portrait_split_layout_hint') }}</div>
       </div>
     </template>
 
@@ -341,7 +340,13 @@
               {{ $t('play.action_switch_ime') }}
             </button>
             <button type="button" class="play-chip" @click="emit('send-host-combo', [0x5b], 0x20, 0x08)">⌘ Space</button>
-            <button type="button" class="play-chip" @click="emit('send-host-combo', [0x5b], 0x09, 0x08)">⌘ Tab</button>
+            <button
+              type="button"
+              class="play-chip"
+              @click="emit('start-host-switcher', { label: '⌘ Tab', modifiers: [0x5b], vk: 0x09 })"
+            >
+              ⌘ Tab
+            </button>
             <button type="button" class="play-chip" @click="emit('send-host-combo', [0x5b, 0xa4], 0x1b, 0x0c)">
               {{ $t('play.action_force_quit') }}
             </button>
@@ -356,7 +361,13 @@
             <button type="button" class="play-chip" @click="emit('send-host-combo', [0x5b], 0x44, 0x08)">
               {{ $t('play.action_show_desktop') }}
             </button>
-            <button type="button" class="play-chip" @click="emit('send-host-combo', [0xa4], 0x09, 0x04)">Alt+Tab</button>
+            <button
+              type="button"
+              class="play-chip"
+              @click="emit('start-host-switcher', { label: 'Alt+Tab', modifiers: [0xa4], vk: 0x09 })"
+            >
+              Alt+Tab
+            </button>
             <button type="button" class="play-chip" @click="emit('send-host-combo', [0xa2, 0xa0], 0x1b, 0x03)">
               {{ $t('play.action_task_manager') }}
             </button>
@@ -538,15 +549,22 @@
             </button>
           </div>
         </div>
-        <div class="play-drawer-chips mt-2">
-          <button
-            type="button"
-            class="play-chip"
-            :class="{ active: hudConfig.edgeDockIcon !== false }"
-            @click="hudConfig.edgeDockIcon = hudConfig.edgeDockIcon === false"
-          >
-            {{ $t('play.hud_edge_dock') }}
-          </button>
+        <div class="play-drawer-row mt-2">
+          <span>{{ $t('play.hud_edge_mode') }}</span>
+          <div class="play-qs-mini-group" role="radiogroup" :aria-label="$t('play.hud_edge_mode')">
+            <button
+              v-for="mode in HUD_EDGE_MODE_OPTIONS"
+              :key="mode.id"
+              type="button"
+              role="radio"
+              :aria-checked="edgeMode === mode.id"
+              class="play-qs-mini-chip"
+              :class="{ active: edgeMode === mode.id }"
+              @click="setHudEdgeMode(hudConfig, mode.id)"
+            >
+              {{ $t(mode.i18nKey) }}
+            </button>
+          </div>
         </div>
       </div>
 
@@ -808,7 +826,6 @@
             </div>
           </div>
         </div>
-        <div class="play-drawer-hint mt-2">{{ $t('play.hud_drag_reorder_hint') }}</div>
       </div>
     </template>
   </PlayDrawer>
@@ -850,6 +867,7 @@ import PlayDrawer from './PlayDrawer.vue';
 import {
   HUD_AUTO_HIDE_OPTIONS,
   HUD_BUTTON_ITEMS,
+  HUD_EDGE_MODE_OPTIONS,
   HUD_OPACITY_MAX,
   HUD_OPACITY_MIN,
   HUD_OPACITY_STEP,
@@ -866,9 +884,11 @@ import {
   PANEL_OPACITY_STEP,
   PLAY_ACCENT_THEMES,
   applyHudPreset,
+  getHudEdgeMode,
   moveHudButton,
   moveHudButtonToIndex,
   resolveAccentHex,
+  setHudEdgeMode,
 } from './hud_config.js';
 import {
   BITRATE_MAX_MBPS,
@@ -964,9 +984,9 @@ const emit = defineEmits([
   'open-custom-transfer',
   'reset-hud-position',
   'reset-hud-defaults',
-  'open-hud-customizer',
   'set-hud-state',
   'send-host-combo',
+  'start-host-switcher',
   'send-host-action',
   'tap-key',
   'disconnect',
@@ -1011,6 +1031,8 @@ function onConfirmSleepHost() {
 /* ---------- Embedded HUD Customization Helpers ---------- */
 
 const activeAccentHex = computed(() => resolveAccentHex(props.hudConfig));
+
+const edgeMode = computed(() => getHudEdgeMode(props.hudConfig));
 
 const enabledButtonCount = computed(() =>
   props.hudConfig.buttonOrder.filter((id) => Boolean(props.hudConfig.visibleButtons[id])).length

@@ -1780,6 +1780,16 @@ namespace webrtc {
   offer_response_t create_session(const offer_request_t &req) {
     offer_response_t resp {};
 
+    constexpr std::size_t kMaxConcurrentSessions = 8;
+    {
+      std::lock_guard lg {g_sessions_mutex};
+      if (g_sessions.size() >= kMaxConcurrentSessions) {
+        resp.status_code = 429;
+        resp.error = "Too many concurrent WebRTC sessions";
+        return resp;
+      }
+    }
+
     if (req.sdp.empty()) {
       resp.status_code = 400;
       resp.error = "Missing SDP offer";
@@ -2249,6 +2259,11 @@ namespace webrtc {
     // display preparation instead of waiting serially behind it.
     {
       std::lock_guard lg {g_sessions_mutex};
+      if (g_sessions.size() >= kMaxConcurrentSessions) {
+        resp.status_code = 429;
+        resp.error = "Too many concurrent WebRTC sessions";
+        return resp;
+      }
       g_sessions.emplace(session_id, managed);
     }
     cleanup_pc_guard.disable();

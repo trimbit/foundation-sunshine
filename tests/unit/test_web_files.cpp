@@ -467,7 +467,7 @@ TEST_F(WebFilesTest, ReservedNamesDirSegmentsTildeBackslashAndConfigRollback) {
 }
 
 TEST_F(WebFilesTest, ConcurrencyLimitsChunkLimitsZeroByteHeartbeatAbsoluteTtlAndCleanup) {
-  web_files::transfer_service_t svc(root_dir_, 128, 30ms, 80ms);
+  web_files::transfer_service_t svc(root_dir_, 128, 150ms, 350ms);
 
   // Fill all MAX_ACTIVE_UPLOADS slots -> 5th returns 429
   std::vector<std::string> ids;
@@ -492,9 +492,9 @@ TEST_F(WebFilesTest, ConcurrencyLimitsChunkLimitsZeroByteHeartbeatAbsoluteTtlAnd
   const auto hb = svc.init_upload("Downloads", "heartbeat.bin", 16);
   ASSERT_EQ(hb.http_status, 200);
   const auto hb_id = hb.body["uploadId"].get<std::string>();
-  std::this_thread::sleep_for(20ms);
+  std::this_thread::sleep_for(60ms);
   ASSERT_EQ(svc.write_chunk(hb_id, 0, "", 0).http_status, 200);
-  std::this_thread::sleep_for(20ms);
+  std::this_thread::sleep_for(120ms);
   EXPECT_EQ(svc.prune_expired(), 1u);
 
   // Absolute max_session_lifetime expires session even with active non-empty chunks
@@ -503,13 +503,13 @@ TEST_F(WebFilesTest, ConcurrencyLimitsChunkLimitsZeroByteHeartbeatAbsoluteTtlAnd
   const auto abs_id = abs_up.body["uploadId"].get<std::string>();
   const char byte = 'a';
   for (int i = 0; i < 6; ++i) {
-    std::this_thread::sleep_for(18ms);
+    std::this_thread::sleep_for(70ms);
     const auto res = svc.write_chunk(abs_id, static_cast<std::uint64_t>(i), &byte, 1);
     if (res.http_status == 404) {
       break;
     }
   }
-  std::this_thread::sleep_for(25ms);
+  std::this_thread::sleep_for(80ms);
   const auto post_abs = svc.write_chunk(abs_id, 6, &byte, 1);
   EXPECT_EQ(post_abs.http_status, 404);
 
@@ -528,4 +528,104 @@ TEST_F(WebFilesTest, ConcurrencyLimitsChunkLimitsZeroByteHeartbeatAbsoluteTtlAnd
   EXPECT_TRUE(fs::exists(default_dir / "keep.txt"));
   EXPECT_TRUE(fs::exists(active_part));
   svc.cleanup_all();
+}
+
+TEST_F(WebFilesTest, DefaultRootTightenedToDownloadsLumenAndAllowHomeMode) {
+  const auto restricted_root = web_files::default_root_dir(false);
+  const auto home_root = web_files::default_root_dir(true);
+  EXPECT_EQ(restricted_root, fs::weakly_canonical(home_root / "Downloads" / "Lumen"));
+
+  // Sandbox service rooted at a non-existent Downloads/Lumen creates it on demand
+  const auto custom_lumen_root = root_dir_ / "fresh_home" / "Downloads" / "Lumen";
+  EXPECT_FALSE(fs::exists(custom_lumen_root));
+  web_files::transfer_service_t svc(
+    custom_lumen_root,
+    web_files::MAX_FILE_SIZE,
+    web_files::UPLOAD_SESSION_TTL,
+    web_files::UPLOAD_SESSION_MAX_LIFETIME,
+    std::string {}
+  );
+  const auto listed = svc.list_directory("", false);
+  ASSERT_EQ(listed.http_status, 200);
+  EXPECT_TRUE(fs::is_directory(custom_lumen_root));
+  EXPECT_EQ(listed.body["relPath"].get<std::string>(), "");
+  EXPECT_EQ(listed.body["defaultUploadRelPath"].get<std::string>(), "");
+
+  // Cannot escape to parent ~/Downloads or ~
+  EXPECT_EQ(svc.list_directory("..").http_status, 403);
+  EXPECT_EQ(svc.list_directory("../..").http_status, 403);
+
+  // Switching root via set_root_dir preserves custom root capability
+  svc.set_root_dir(root_dir_, std::string(web_files::DEFAULT_SUBDIR));
+  EXPECT_EQ(svc.root_dir(), fs::weakly_canonical(root_dir_));
+  const auto switched = svc.list_directory("", false);
+  ASSERT_EQ(switched.http_status, 200);
+  EXPECT_EQ(switched.body["relPath"].get<std::string>(), "Downloads/lumen/webplay");
+}
+
+TEST_F(WebFilesTest, BlocksHomeModeLibraryShellDotfilesEnvAndConfigSecrets) {
+  const std::vector<std::string> sensitive_files {
+    "Library/Application Support/SecretApp/db.sqlite",
+    "Library/Group Containers/group.example/data.plist",
+    "Library/Preferences/com.example.secret.plist",
+    "Library/Cookies/Cookies.binarycookies",
+    "Library/Keychains/login.keychain-db",
+    ".zshrc",
+    ".zshenv",
+    ".zprofile",
+    ".bashrc",
+    ".bash_profile",
+    ".profile",
+    ".env",
+    ".env.local",
+    "Downloads/project/.env",
+    "Downloads/project/.env.production",
+    ".config/gh/hosts.yml",
+    ".config/custom_app/credentials.json",
+  };
+
+  for (const auto &rel : sensitive_files) {
+    const auto full = root_dir_ / rel;
+    fs::create_directories(full.parent_path());
+    write_text(full, "secret");
+  }
+  fs::create_directories(root_dir_ / "Downloads/project");
+  write_text(root_dir_ / "Downloads/project/readme.txt", "ok");
+
+  web_files::transfer_service_t svc(root_dir_);
+
+  for (const auto &rel : sensitive_files) {
+    EXPECT_EQ(svc.prepare_download(rel).http_status, 403) << "should block download: " << rel;
+  }
+  EXPECT_EQ(svc.list_directory("Library").http_status, 403);
+  EXPECT_EQ(svc.list_directory("Library/Application Support").http_status, 403);
+  EXPECT_EQ(svc.list_directory("Library/Group Containers").http_status, 403);
+  EXPECT_EQ(svc.list_directory("Library/Preferences").http_status, 403);
+  EXPECT_EQ(svc.list_directory(".config").http_status, 403);
+  EXPECT_EQ(svc.init_upload("Library/Preferences", "evil.plist", 8).http_status, 403);
+  EXPECT_EQ(svc.init_upload(".config/custom_app", "evil.json", 8).http_status, 403);
+
+  // Listing home with include_hidden=true must omit Library, .config, shell dotfiles, and .env*
+  const auto home_list = svc.list_directory("~", true);
+  ASSERT_EQ(home_list.http_status, 200);
+  for (const auto &entry : home_list.body["entries"]) {
+    const auto name = entry["name"].get<std::string>();
+    EXPECT_NE(name, "Library");
+    EXPECT_NE(name, ".config");
+    EXPECT_NE(name, ".zshrc");
+    EXPECT_NE(name, ".zshenv");
+    EXPECT_NE(name, ".zprofile");
+    EXPECT_NE(name, ".bashrc");
+    EXPECT_NE(name, ".bash_profile");
+    EXPECT_NE(name, ".profile");
+    EXPECT_NE(name, ".env");
+    EXPECT_NE(name, ".env.local");
+  }
+
+  // Listing Downloads/project with include_hidden=true must omit .env* while keeping readme.txt
+  const auto proj_list = svc.list_directory("Downloads/project", true);
+  ASSERT_EQ(proj_list.http_status, 200);
+  ASSERT_EQ(proj_list.body["entries"].size(), 1u);
+  EXPECT_EQ(proj_list.body["entries"][0]["name"].get<std::string>(), "readme.txt");
+  EXPECT_EQ(svc.prepare_download("Downloads/project/readme.txt").http_status, 200);
 }
