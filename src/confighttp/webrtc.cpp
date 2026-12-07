@@ -17,6 +17,7 @@
 #include "src/video.h"
 #include "src/webrtc/clipboard_wire.h"
 #include "src/webrtc/webrtc_host.h"
+#include "src/webrtc/webrtc_protocol.h"
 #include "src/webrtc/webrtc_transport.h"
 
 #include <atomic>
@@ -258,6 +259,7 @@ namespace confighttp::webrtc {
       const auto result = ::webrtc::create_session(req);
       if (!result.ok) {
         const auto status = result.status_code == 400 ? web::StatusCode::bad_request :
+                            result.status_code == 429 ? web::StatusCode::too_many_requests :
                             result.status_code == 503 ? web::StatusCode::service_unavailable :
                                                         web::StatusCode::internal_server_error;
         write_json_reply(std::move(response), status, {
@@ -325,9 +327,74 @@ namespace confighttp::webrtc {
       });
     }
 
+    bool
+    is_safe_clipboard_blob_mime(std::string_view raw_mime) {
+      const auto semi = raw_mime.find(';');
+      const auto media = ::webrtc::to_lower_ascii(::webrtc::trim_ascii(raw_mime.substr(0, semi)));
+      return media == "text/plain" ||
+             media == "image/png" ||
+             media == "image/jpeg" ||
+             media == "image/webp" ||
+             media == "image/gif" ||
+             media == "application/vnd.sunshine.file-offer+json" ||
+             media == "application/octet-stream";
+    }
+
+    bool
+    check_clipboard_same_origin(resp_https_t &response, const req_https_t &request) {
+      if (const auto sfs = request->header.find("Sec-Fetch-Site"); sfs != request->header.end()) {
+        const auto val = ::webrtc::to_lower_ascii(::webrtc::trim_ascii(sfs->second));
+        if (val != "same-origin" && val != "none") {
+          write_json_reply(std::move(response), web::StatusCode::forbidden, {
+            { "status", false },
+            { "error", "Cross-site request forbidden" },
+          });
+          return false;
+        }
+      }
+      if (const auto origin = request->header.find("Origin"); origin != request->header.end()) {
+        const auto host = request->header.find("Host");
+        if (host == request->header.end() || !::webrtc::is_same_origin(origin->second, host->second)) {
+          write_json_reply(std::move(response), web::StatusCode::forbidden, {
+            { "status", false },
+            { "error", "Cross-origin request forbidden" },
+          });
+          return false;
+        }
+      }
+      return true;
+    }
+
+    void
+    harden_clipboard_blob_headers(web::CaseInsensitiveMultimap &headers) {
+      if (const auto ct = headers.find("Content-Type"); ct != headers.end()) {
+        if (!is_safe_clipboard_blob_mime(ct->second)) {
+          headers.erase("Content-Type");
+          headers.emplace("Content-Type", "application/octet-stream");
+        }
+      }
+      headers.erase("Content-Disposition");
+      headers.emplace("Content-Disposition", "attachment");
+      headers.erase("Content-Security-Policy");
+      headers.emplace("Content-Security-Policy", "default-src 'none'; sandbox; frame-ancestors 'none';");
+      headers.erase("X-Content-Type-Options");
+      headers.emplace("X-Content-Type-Options", "nosniff");
+      headers.erase("X-Frame-Options");
+      headers.emplace("X-Frame-Options", "DENY");
+    }
+
     void
     postWebRtcClipboardBlob(resp_https_t response, req_https_t request) {
       if (!authenticate(response, request)) return;
+      if (!check_clipboard_same_origin(response, request)) return;
+      const auto ct = request->header.find("Content-Type");
+      if (ct == request->header.end() || !is_safe_clipboard_blob_mime(ct->second)) {
+        write_json_reply(std::move(response), web::StatusCode::unsupported_media_type, {
+          { "status", false },
+          { "error", "Unsupported clipboard MIME type" },
+        });
+        return;
+      }
       auto res = clipboard_http::process_blob_upload(request);
       response->write(res.status, res.body, res.headers);
     }
@@ -335,13 +402,18 @@ namespace confighttp::webrtc {
     void
     getWebRtcClipboardBlob(resp_https_t response, req_https_t request) {
       if (!authenticate(response, request)) return;
+      if (!check_clipboard_same_origin(response, request)) return;
       auto res = clipboard_http::process_blob_get(request);
+      if (res.status == web::StatusCode::ok) {
+        harden_clipboard_blob_headers(res.headers);
+      }
       response->write(res.status, res.body, res.headers);
     }
 
     void
     getWebRtcClipboardFileDownload(resp_https_t response, req_https_t request) {
       if (!authenticate(response, request)) return;
+      if (!check_clipboard_same_origin(response, request)) return;
       file_transfer_http::handle_download(*response, *request);
     }
 
