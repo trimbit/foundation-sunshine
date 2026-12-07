@@ -52,6 +52,20 @@ namespace lumen_ext {
     take_string("webrtc_turn_secret", config::stream.webrtc_turn_secret);
     take_string("webrtc_port_range", config::stream.webrtc_port_range);
     take_string("web_file_transfer_dir", config::stream.web_file_transfer_dir);
+
+    if (auto it = vars.find("web_files_allow_home"); it != vars.end()) {
+      std::string lower = it->second;
+      for (char &c : lower) {
+        if (c >= 'A' && c <= 'Z') {
+          c = static_cast<char>(c - 'A' + 'a');
+        }
+      }
+      const bool val = (lower == "enabled" || lower == "true" || lower == "1" || lower == "yes" || lower == "on");
+      BOOST_LOG(info) << "config: 'web_files_allow_home' = "sv << (val ? "enabled"sv : "disabled"sv);
+      modified_settings["web_files_allow_home"] = val ? "enabled"s : "disabled"s;
+      config::stream.web_files_allow_home = val;
+      vars.erase(it);
+    }
   }
 
   inline void
