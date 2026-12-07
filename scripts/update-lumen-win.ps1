@@ -1,5 +1,5 @@
 ﻿# One-click updater for Windows hosts running our patched Lumen Foundation Sunshine.
-# Downloads the latest Sunshine-Lumen WindowsInstaller.exe from hx258263787/foundation-sunshine
+# Downloads the latest Sunshine-Lumen WindowsInstaller.exe from trimbit/foundation-sunshine
 # and runs a silent in-place upgrade (preserving config & Moonlight client pairings).
 #
 # Usage (Administrator PowerShell):
@@ -8,7 +8,7 @@
 #   .\update-lumen-win.ps1 -Tag lumen-v2026.1204.13405.杂鱼
 #   .\update-lumen-win.ps1 -Interactive    # Show Inno Setup wizard UI
 param(
-  [string]$Repo = "hx258263787/foundation-sunshine",
+  [string]$Repo = "trimbit/foundation-sunshine",
   [string]$Tag = "",
   [switch]$IncludePrerelease,
   [switch]$Interactive

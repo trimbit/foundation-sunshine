@@ -5,7 +5,7 @@ name: Lumen Auto-Sync & Windows Patch Release
 # incrementally builds sunshine.exe + /play assets with MSYS2 clang + ccache,
 # overlays them onto upstream's official Portable-x64.zip (preserving upstream's
 # signed helpers, Panel GUI, drivers, and RTX Video HDR adapter), and publishes
-# complete WindowsInstaller.exe + Portable-x64.zip to this fork's GitHub Releases.
+# WindowsInstaller.exe + Portable-x64.zip + lightweight Patch-x64.zip to Releases.
 
 on:
   schedule:
@@ -371,10 +371,12 @@ jobs:
             gh cache delete $entry.Id --repo $env:GITHUB_REPOSITORY
           }
 
-      - name: Overlay upstream Portable-x64.zip & package full WindowsInstaller.exe + Portable-x64.zip
+      - name: Overlay upstream Portable-x64.zip & package Installer, Portable, and Patch zips
         shell: msys2 {0}
         env:
           UPSTREAM_TAG: ${{ needs.sync.outputs.upstream_tag }}
+          RELEASE_TAG: ${{ needs.sync.outputs.release_tag }}
+          BUILD_SHA: ${{ needs.sync.outputs.build_sha }}
         run: |
           set -euo pipefail
           mkdir -p artifacts build/cpack_artifacts
@@ -405,6 +407,7 @@ jobs:
           SAFE_TAG="${UPSTREAM_TAG#v}"
           INSTALLER_OUT="artifacts/Sunshine-Lumen.${SAFE_TAG}.WindowsInstaller.exe"
           PORTABLE_OUT="artifacts/Sunshine-Lumen.${SAFE_TAG}.Portable-x64.zip"
+          PATCH_OUT="artifacts/Sunshine-Lumen.${SAFE_TAG}.Patch-x64.zip"
 
           cp build/cpack_artifacts/Sunshine-engine.exe "$INSTALLER_OUT"
 
@@ -414,7 +417,29 @@ jobs:
           cp -a build/inno_staging build/portable_pack/Sunshine
           (cd build/portable_pack && cmake -E tar cf "../../${PORTABLE_OUT}" --format=zip Sunshine)
 
-          (cd artifacts && sha256sum "Sunshine-Lumen.${SAFE_TAG}.WindowsInstaller.exe" "Sunshine-Lumen.${SAFE_TAG}.Portable-x64.zip" > SHA256SUMS.txt)
+          # Pack lightweight reversible Patch-x64.zip (only sunshine.exe + assets/play + 1-click scripts)
+          rm -rf build/patch_pack
+          mkdir -p build/patch_pack/Lumen-Patch/assets/play
+          cp -f build/sunshine-stripped.exe build/patch_pack/Lumen-Patch/sunshine.exe
+          cp -r build/assets/play/. build/patch_pack/Lumen-Patch/assets/play/
+          cp -f scripts/lumen-patch/lumen-patch.ps1 build/patch_pack/Lumen-Patch/lumen-patch.ps1
+          cp -f scripts/lumen-patch/install-patch.bat build/patch_pack/Lumen-Patch/install-patch.bat
+          cp -f scripts/lumen-patch/uninstall-patch.bat build/patch_pack/Lumen-Patch/uninstall-patch.bat
+          SUNSHINE_SHA256="$(sha256sum build/patch_pack/Lumen-Patch/sunshine.exe | awk '{print $1}')"
+          cat > build/patch_pack/Lumen-Patch/patch-manifest.json <<EOF
+          {
+            "release_tag": "${RELEASE_TAG}",
+            "upstream_tag": "${UPSTREAM_TAG}",
+            "build_sha": "${BUILD_SHA}",
+            "sunshine_exe_sha256": "${SUNSHINE_SHA256}"
+          }
+          EOF
+          (cd build/patch_pack && cmake -E tar cf "../../${PATCH_OUT}" --format=zip Lumen-Patch)
+
+          (cd artifacts && sha256sum \
+            "Sunshine-Lumen.${SAFE_TAG}.WindowsInstaller.exe" \
+            "Sunshine-Lumen.${SAFE_TAG}.Portable-x64.zip" \
+            "Sunshine-Lumen.${SAFE_TAG}.Patch-x64.zip" > SHA256SUMS.txt)
           ls -lh artifacts/
 
       - name: Upload workflow artifacts
@@ -440,7 +465,8 @@ jobs:
 
           - **Base**: ``$env:UPSTREAM_TAG`` (official upstream GUI, Panel, drivers, and RTX/DLSS adapters preserved)
           - **Build commit**: ``$env:BUILD_SHA``
-          - **Install / Upgrade**: Download ``WindowsInstaller.exe`` and run directly to upgrade in place (existing config and Moonlight pairings are preserved).
+          - **Overlay Patch (existing Foundation Sunshine users)**: Download ``Patch-x64.zip``, extract, and double-click ``install-patch.bat`` (double-click ``uninstall-patch.bat`` anytime to restore pure upstream without touching config or pairings).
+          - **Full Install / Upgrade**: Download ``WindowsInstaller.exe`` and run directly to install or upgrade in place (existing config and Moonlight pairings are preserved).
           "@
 
           $exists = $false
