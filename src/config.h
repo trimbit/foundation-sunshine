@@ -180,6 +180,7 @@ namespace config {
     std::string webrtc_turn_secret;
     std::string webrtc_port_range;
     std::string web_file_transfer_dir;
+    bool web_files_allow_home = false;
   };
 
   // Sleep mode options for PC sleep command
