@@ -7,6 +7,7 @@
 #include "src/webrtc/webrtc_transport.h"
 
 #include <chrono>
+#include <thread>
 #include <cstddef>
 #include <cstdint>
 #include <gtest/gtest.h>
@@ -498,6 +499,13 @@ TEST(WebRtcTransportTest, CreateSessionPropagatesClientIdUseVddAndCustomScreenMo
   EXPECT_TRUE(captured.enable_sops);
   EXPECT_EQ(captured.env_use_vdd, "true");
   EXPECT_EQ(captured.env_screen_mode, "3");
+
+  // Wait for the async startup thread to mark host_prepared before testing stop_session teardown.
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (webrtc::session_count() < 1 && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  ASSERT_EQ(webrtc::session_count(), 1);
 
   EXPECT_TRUE(webrtc::stop_session(resp.session_id));
   EXPECT_EQ(webrtc_test_stubs::release_stopped_host_session_calls(), 1);
