@@ -3794,6 +3794,7 @@ namespace video {
     auto shutdown_event = mail->event<bool>(mail::shutdown);
     auto packets = mail::man->queue<packet_t>(mail::video_packets);
     auto idr_events = mail->event<bool>(mail::idr);
+    auto fps_cap_events = mail->event<int>(kMailFpsCap);
     auto invalidate_ref_frames_events = mail->event<std::pair<int64_t, int64_t>>(mail::invalidate_ref_frames);
     auto dynamic_param_events_ptr = dynamic_param_events.value_or(mail::man->event<dynamic_param_t>(mail::dynamic_param_change));
     auto input_activity_event = mail->event<std::chrono::steady_clock::time_point>(mail::input_activity);
@@ -3865,6 +3866,7 @@ namespace video {
       return shutdown_event->peek() ||
              reinit_event.peek() ||
              idr_events->peek() ||
+             fps_cap_events->peek() ||
              dynamic_param_events_ptr->peek();
     };
     auto pop_image_interruptible = [&](const std::chrono::duration<double, std::milli> &wait_time, bool allow_input_preemption) -> image_pop_result_t {
@@ -3924,6 +3926,7 @@ namespace video {
 
     auto last_encode_time = std::chrono::steady_clock::now();
     image_pop_result_t deferred_micro_frame;
+    bool deferred_by_fps_cap = false;
     // A frame that takes this long is a hang worth a report (crash/crash.h); the wait for the next capture is bounded by the frame time
     crash::watched_thread_t crash_watch("video-encode", 15000);
 
@@ -3938,6 +3941,7 @@ namespace video {
       // the blank dummy frame just to let Moonlight know that we're alive.
       if (shutdown_event->peek() || !images->running() || (reinit_event.peek() && frame_nr > 1)) {
         deferred_micro_frame.reset();
+        deferred_by_fps_cap = false;
         break;
       }
 
@@ -3952,6 +3956,22 @@ namespace video {
       if (idr_events->peek()) {
         requested_idr_frame = true;
         idr_events->pop();
+      }
+
+      if (fps_cap_events->peek()) {
+        if (auto new_fps_cap = fps_cap_events->pop(0ms)) {
+          const bool was_capped = stepped_idle_pacer.has_fps_cap();
+          stepped_idle_pacer.set_fps_cap(static_cast<double>(*new_fps_cap));
+          if (was_capped && !stepped_idle_pacer.has_fps_cap()) {
+            stepped_idle_pacer.reset_after_fps_cap_cleared(std::chrono::steady_clock::now());
+          }
+          if (stepped_idle_pacer.has_fps_cap()) {
+            BOOST_LOG(info) << "Video: session FPS cap set to "sv << stepped_idle_pacer.fps_cap() << "fps"sv;
+          }
+          else {
+            BOOST_LOG(info) << "Video: session FPS cap cleared"sv;
+          }
+        }
       }
 
       apply_pending_nr_change();
@@ -4019,7 +4039,8 @@ namespace video {
         input_boost_active,
         config::video.minimum_fps_target,
         config::video.variable_refresh_rate,
-        static_cast<bool>(deferred_micro_frame));
+        static_cast<bool>(deferred_micro_frame),
+        deferred_by_fps_cap);
 
       std::optional<std::chrono::steady_clock::time_point> frame_timestamp;
       std::optional<platf::frame_pipeline_trace_t> pipeline_trace;
@@ -4065,13 +4086,21 @@ namespace video {
           input_active = is_user_input_active(pop_now, input_boost_active);
           sync_pframe_feedback(pop_now, input_active);
 
-          if (!requested_idr_frame && !frame->is_replay && config::video.minimum_fps_target == 0 &&
-              stepped_idle_pacer.should_throttle_real_frame(pop_now, -1.0f, input_active)) {
+          const bool throttled_by_cap = !requested_idr_frame && !frame->is_replay &&
+                                        stepped_idle_pacer.should_throttle_by_fps_cap(pop_now);
+          const bool throttled_by_micro = !requested_idr_frame && !frame->is_replay && !throttled_by_cap &&
+                                          config::video.minimum_fps_target == 0 &&
+                                          stepped_idle_pacer.should_throttle_real_frame(pop_now, -1.0f, input_active);
+          if (throttled_by_cap || throttled_by_micro) {
+            if (throttled_by_cap && !stepped_idle_pacer.is_micro_update_frame(-1.0f, input_active)) {
+              deferred_by_fps_cap = true;
+            }
             deferred_micro_frame = std::move(frame);
             continue;
           }
 
           deferred_micro_frame.reset();
+          deferred_by_fps_cap = false;
           counts_as_active_motion = !frame->is_replay &&
                                     !stepped_idle_pacer.is_micro_update_frame(-1.0f, input_active);
           if (!convert_popped_frame(frame)) {
@@ -4081,12 +4110,15 @@ namespace video {
         }
         else if (!images->running()) {
           deferred_micro_frame.reset();
+          deferred_by_fps_cap = false;
           break;
         }
-        else if (deferred_micro_frame) {
+        else if (deferred_micro_frame && !fps_cap_events->peek()) {
           auto flush_frame = std::move(deferred_micro_frame);
+          const bool was_cap_deferred = deferred_by_fps_cap;
           deferred_micro_frame.reset();
-          counts_as_active_motion = false;
+          deferred_by_fps_cap = false;
+          counts_as_active_motion = was_cap_deferred;
           if (!convert_popped_frame(flush_frame)) {
             break;
           }
@@ -4094,8 +4126,10 @@ namespace video {
       }
       else if (deferred_micro_frame) {
         auto flush_frame = std::move(deferred_micro_frame);
+        const bool was_cap_deferred = deferred_by_fps_cap;
         deferred_micro_frame.reset();
-        counts_as_active_motion = false;
+        deferred_by_fps_cap = false;
+        counts_as_active_motion = was_cap_deferred;
         if (!convert_popped_frame(flush_frame)) {
           break;
         }
@@ -4103,15 +4137,17 @@ namespace video {
 
       if (amf_output_failed) {
         deferred_micro_frame.reset();
+        deferred_by_fps_cap = false;
         if (backend_failure_handler) backend_failure_handler();
         break;
       }
       if (shutdown_event->peek() || (reinit_event.peek() && frame_nr > 1)) {
         deferred_micro_frame.reset();
+        deferred_by_fps_cap = false;
         break;
       }
       if (!has_new_frame && !requested_idr_frame &&
-          (idr_events->peek() || dynamic_param_events_ptr->peek())) {
+          (idr_events->peek() || fps_cap_events->peek() || dynamic_param_events_ptr->peek())) {
         continue;
       }
 

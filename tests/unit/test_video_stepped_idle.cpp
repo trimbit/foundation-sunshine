@@ -286,3 +286,43 @@ TEST(DuplicateFramePacerTest, BitstreamMicroIdleHysteresisAvoidsBounceAndWakesOn
   EXPECT_FALSE(pacer.is_bitstream_micro_idle());
   EXPECT_FALSE(pacer.should_throttle_real_frame(t_wake + milliseconds(10), 1.0f, false));
 }
+
+TEST(DuplicateFramePacerTest, SessionFpsCapThrottlesAndClearsCleanly) {
+  using namespace std::chrono;
+  const auto pacing = video::compute_min_fps_pacing(0.0, 60);
+  video::duplicate_frame_pacer_t pacer { pacing };
+
+  const auto t0 = steady_clock::time_point {};
+  pacer.on_frame_encoded(t0, true, true);
+
+  EXPECT_FALSE(pacer.has_fps_cap());
+  EXPECT_DOUBLE_EQ(pacer.fps_cap(), 0.0);
+  EXPECT_FALSE(pacer.should_throttle_by_fps_cap(t0 + milliseconds(5)));
+
+  pacer.set_fps_cap(10.0);
+  EXPECT_TRUE(pacer.has_fps_cap());
+  EXPECT_DOUBLE_EQ(pacer.fps_cap(), 10.0);
+  EXPECT_TRUE(pacer.should_throttle_by_fps_cap(t0 + milliseconds(16)));
+  EXPECT_TRUE(pacer.should_throttle_by_fps_cap(t0 + milliseconds(99)));
+  EXPECT_FALSE(pacer.should_throttle_by_fps_cap(t0 + milliseconds(100)));
+
+  const std::chrono::duration<double, std::milli> base_ms { 16.67 };
+  EXPECT_NEAR(
+    video::effective_stepped_idle_wait_time(pacer, t0 + milliseconds(40), base_ms, true, 30, true, false, false).count(),
+    60.0,
+    1.0);
+  EXPECT_NEAR(
+    video::effective_stepped_idle_wait_time(pacer, t0 + milliseconds(40), base_ms, false, 0, false, true, true).count(),
+    60.0,
+    1.0);
+
+  pacer.set_fps_cap(60.0);
+  EXPECT_FALSE(pacer.has_fps_cap());
+
+  pacer.set_fps_cap(5.0);
+  pacer.set_fps_cap(0.0);
+  EXPECT_FALSE(pacer.has_fps_cap());
+  EXPECT_DOUBLE_EQ(
+    video::effective_stepped_idle_wait_time(pacer, t0 + milliseconds(50), base_ms, false, 0, false, true, true).count(),
+    0.0);
+}

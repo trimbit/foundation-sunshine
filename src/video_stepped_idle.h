@@ -10,12 +10,15 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <deque>
 #include <limits>
 #include <optional>
+#include <string_view>
 
 namespace video {
+  inline constexpr std::string_view kMailFpsCap = "fps_cap";
   struct min_fps_pacing_t {
     double target_fps;
     double active_min_fps;
@@ -106,15 +109,63 @@ namespace video {
     explicit duplicate_frame_pacer_t(min_fps_pacing_t pacing)
         : _pacing { pacing } {}
 
+    void
+    set_fps_cap(double max_fps) noexcept {
+      if (!std::isfinite(max_fps) || max_fps <= 0.0 || max_fps >= _pacing.target_fps) {
+        _fps_cap_fps = 0.0;
+        _fps_cap_interval.reset();
+        return;
+      }
+      const double clamped = std::clamp(max_fps, 0.5, _pacing.target_fps);
+      _fps_cap_fps = clamped;
+      _fps_cap_interval = std::chrono::duration<double, std::milli> { 1000.0 / clamped };
+    }
+
+    void
+    reset_after_fps_cap_cleared(std::chrono::steady_clock::time_point now) {
+      _last_active_time = now;
+      _recent_motion_frames.clear();
+      _recent_motion_frames.push_back(now);
+    }
+
+    [[nodiscard]] double
+    fps_cap() const noexcept {
+      return _fps_cap_fps;
+    }
+
+    [[nodiscard]] bool
+    has_fps_cap() const noexcept {
+      return _fps_cap_interval.has_value();
+    }
+
+    [[nodiscard]] bool
+    should_throttle_by_fps_cap(std::chrono::steady_clock::time_point now) const noexcept {
+      if (!_fps_cap_interval || !_last_frame_time) {
+        return false;
+      }
+      const auto elapsed = std::chrono::duration_cast<std::chrono::duration<double, std::milli>>(now - *_last_frame_time);
+      return elapsed < *_fps_cap_interval;
+    }
+
     [[nodiscard]] std::chrono::duration<double, std::milli>
     next_wait_timeout(
       std::chrono::steady_clock::time_point now,
-      bool has_deferred_micro_frame = false
+      bool has_deferred_micro_frame = false,
+      bool has_deferred_cap_frame = false
     ) const {
       auto stage_timeout = current_stage_timeout(now);
       if (has_deferred_micro_frame && _bitstream_micro_idle) {
         const std::chrono::duration<double, std::milli> probe_cap { _pacing.micro_motion_probe_max };
         stage_timeout = std::min(stage_timeout, probe_cap);
+      }
+      if (_fps_cap_interval) {
+        stage_timeout = std::max(stage_timeout, *_fps_cap_interval);
+        if (has_deferred_cap_frame) {
+          stage_timeout = std::min(stage_timeout, *_fps_cap_interval);
+        }
+      }
+      else if (has_deferred_cap_frame) {
+        return std::chrono::duration<double, std::milli> { 0.0 };
       }
       if (!_last_frame_time) {
         return stage_timeout;
@@ -122,7 +173,7 @@ namespace video {
 
       const auto duplicate_step = std::chrono::duration_cast<std::chrono::steady_clock::duration>(stage_timeout);
       auto deadline = *_last_frame_time + duplicate_step;
-      if (_next_allowed_duplicate && *_next_allowed_duplicate > deadline) {
+      if (!has_deferred_cap_frame && _next_allowed_duplicate && *_next_allowed_duplicate > deadline) {
         deadline = *_next_allowed_duplicate;
       }
 
@@ -290,6 +341,8 @@ namespace video {
     std::deque<std::chrono::steady_clock::time_point> _recent_motion_frames;
     std::size_t _consecutive_small_pframes { 0 };
     bool _bitstream_micro_idle { false };
+    double _fps_cap_fps { 0.0 };
+    std::optional<std::chrono::duration<double, std::milli>> _fps_cap_interval;
   };
 
   /**
@@ -304,8 +357,15 @@ namespace video {
     bool input_boost_active,
     int minimum_fps_target,
     bool variable_refresh_rate = false,
-    bool has_deferred_micro_frame = false
+    bool has_deferred_micro_frame = false,
+    bool has_deferred_cap_frame = false
   ) {
+    if (pacer.has_fps_cap()) {
+      return pacer.next_wait_timeout(now, has_deferred_micro_frame, has_deferred_cap_frame);
+    }
+    if (has_deferred_cap_frame) {
+      return std::chrono::duration<double, std::milli> { 0.0 };
+    }
     if (input_boost_active || minimum_fps_target > 0) {
       return base_effective_frame_time;
     }

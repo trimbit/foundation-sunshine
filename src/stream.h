@@ -250,6 +250,9 @@ namespace stream {
     set_session_bitrate(session_t &session, int bitrate_kbps, bool notify_client = false);
 
     bool
+    set_fps_cap(session_t &session, int max_fps);
+
+    bool
     resize_session(session_t &session, int &width_io, int &height_io, double &scale_io);
 
     bool

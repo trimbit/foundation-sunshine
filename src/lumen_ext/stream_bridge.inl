@@ -89,6 +89,16 @@ set_session_bitrate(session_t &session, int bitrate_kbps, bool notify_client) {
 }
 
 bool
+set_fps_cap(session_t &session, int max_fps) {
+  if (session.lifecycle.state() != state_e::RUNNING || !session.mail) {
+    return false;
+  }
+  const int sanitized = (max_fps > 0) ? std::clamp(max_fps, 1, 240) : 0;
+  session.mail->event<int>(std::string_view { "fps_cap" })->raise(sanitized);
+  return true;
+}
+
+bool
 resize_session(session_t &session, int &width_io, int &height_io, double &scale_io) {
   if (session.lifecycle.state() != state_e::RUNNING) {
     width_io = session.config.monitor.width;
