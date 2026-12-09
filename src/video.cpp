@@ -3927,6 +3927,31 @@ namespace video {
     auto last_encode_time = std::chrono::steady_clock::now();
     image_pop_result_t deferred_micro_frame;
     bool deferred_by_fps_cap = false;
+    int active_fps_cap_bitrate_kbps = 0;
+    auto sync_fps_cap_bitrate = [&](bool force_apply = false) {
+      if (needs_bitrate_rebuild) {
+        return;
+      }
+      const int base_kbps = session->bitrate_budget ?
+                              session->bitrate_budget->applied().encoder_kbps :
+                              config.bitrate;
+      if (stepped_idle_pacer.has_fps_cap()) {
+        const int target_kbps = compute_fps_cap_bitrate_kbps(
+          base_kbps,
+          stepped_idle_pacer.fps_cap(),
+          stepped_idle_pacing.target_fps);
+        if (force_apply || target_kbps != active_fps_cap_bitrate_kbps) {
+          if (session->set_bitrate(target_kbps)) {
+            active_fps_cap_bitrate_kbps = target_kbps;
+          }
+        }
+      }
+      else if (active_fps_cap_bitrate_kbps > 0) {
+        if (session->set_bitrate(base_kbps)) {
+          active_fps_cap_bitrate_kbps = 0;
+        }
+      }
+    };
     // A frame that takes this long is a hang worth a report (crash/crash.h); the wait for the next capture is bounded by the frame time
     crash::watched_thread_t crash_watch("video-encode", 15000);
 
@@ -3965,8 +3990,10 @@ namespace video {
           if (was_capped && !stepped_idle_pacer.has_fps_cap()) {
             stepped_idle_pacer.reset_after_fps_cap_cleared(std::chrono::steady_clock::now());
           }
+          sync_fps_cap_bitrate(false);
           if (stepped_idle_pacer.has_fps_cap()) {
-            BOOST_LOG(info) << "Video: session FPS cap set to "sv << stepped_idle_pacer.fps_cap() << "fps"sv;
+            BOOST_LOG(info) << "Video: session FPS cap set to "sv << stepped_idle_pacer.fps_cap()
+                            << "fps (bitrate="sv << active_fps_cap_bitrate_kbps << "Kbps)"sv;
           }
           else {
             BOOST_LOG(info) << "Video: session FPS cap cleared"sv;
@@ -4007,9 +4034,18 @@ namespace video {
 
       std::optional<encoder_rebuild_context_t> rebuild_context;
       if (current_img) rebuild_context.emplace(*disp, encoder, config, *current_img);
+      const int prev_budget_encoder_kbps = session->bitrate_budget ?
+                                             session->bitrate_budget->applied().encoder_kbps :
+                                             config.bitrate;
       const bool session_rebuilt = apply_pending_bitrate(session, rebuild_context ? &*rebuild_context : nullptr, &nr_change_event);
       if (session_rebuilt) {
         seen_pframe_seq = session->last_pframe_seq.load(std::memory_order_acquire);
+      }
+      const int cur_budget_encoder_kbps = session->bitrate_budget ?
+                                            session->bitrate_budget->applied().encoder_kbps :
+                                            config.bitrate;
+      if (stepped_idle_pacer.has_fps_cap() && (session_rebuilt || cur_budget_encoder_kbps != prev_budget_encoder_kbps)) {
+        sync_fps_cap_bitrate(true);
       }
       const auto preconverted_image = session_rebuilt ? current_img : std::shared_ptr<platf::img_t> {};
 

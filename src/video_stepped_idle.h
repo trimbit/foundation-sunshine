@@ -104,6 +104,23 @@ namespace video {
     return std::max<std::size_t>(kMinThresholdBytes, static_cast<std::size_t>(std::max(0.0, threshold)));
   }
 
+  /**
+   * @brief Compute the temporary encoder bitrate ceiling while a per-session FPS cap is active.
+   */
+  [[nodiscard]] inline int
+  compute_fps_cap_bitrate_kbps(int base_bitrate_kbps, double cap_fps, double target_fps) noexcept {
+    if (base_bitrate_kbps <= 0 || !std::isfinite(cap_fps) || cap_fps <= 0.0 ||
+        !std::isfinite(target_fps) || target_fps <= 0.0 || cap_fps >= target_fps) {
+      return base_bitrate_kbps;
+    }
+    constexpr int kMinBackgroundBitrateKbps = 50;
+    constexpr double kMaxKbpsPerFps = 64.0;
+    const double scaled = static_cast<double>(base_bitrate_kbps) * (cap_fps / target_fps);
+    const double per_fps_ceiling = cap_fps * kMaxKbpsPerFps;
+    const int capped = static_cast<int>(std::lround(std::min(scaled, per_fps_ceiling)));
+    return std::clamp(capped, std::min(kMinBackgroundBitrateKbps, base_bitrate_kbps), base_bitrate_kbps);
+  }
+
   class duplicate_frame_pacer_t {
   public:
     explicit duplicate_frame_pacer_t(min_fps_pacing_t pacing)
