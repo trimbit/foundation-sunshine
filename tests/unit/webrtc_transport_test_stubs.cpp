@@ -221,6 +221,11 @@ namespace stream {
     }
 
     bool
+    set_fps_cap(session_t &, int) {
+      return true;
+    }
+
+    bool
     resize_session(session_t &, int &, int &, double &) {
       return true;
     }
