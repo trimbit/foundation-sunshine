@@ -42,7 +42,7 @@ typedef struct conn_impl {
 	addr_record_t tcp_dst;
 	tcp_state_t tcp_state;
 	mutex_t send_mutex;
-	int send_ds;
+	udp_qos_state_t qos_state;
 	timestamp_t next_timestamp;
 } conn_impl_t;
 
@@ -566,6 +566,7 @@ void conn_poll_cleanup(juice_agent_t *agent) {
 	conn_poll_interrupt(agent);
 
 	mutex_destroy(&conn_impl->send_mutex);
+	udp_cleanup_diffserv(conn_impl->udp_sock, &conn_impl->qos_state);
 	closesocket(conn_impl->udp_sock);
 	closesocket(conn_impl->tcp_sock);
 	free(agent->conn_impl);
@@ -632,13 +633,8 @@ int conn_poll_send(juice_agent_t *agent, const addr_record_t *dst, const char *d
 			ret = -SEAGAIN;
 		}
 	} else {
-		if (conn_impl->send_ds >= 0 && conn_impl->send_ds != ds) {
-			JLOG_VERBOSE("Setting Differentiated Services field to 0x%X", ds);
-			if (udp_set_diffserv(conn_impl->udp_sock, ds) == 0)
-				conn_impl->send_ds = ds;
-			else
-				conn_impl->send_ds = -1; // disable for next time
-		}
+		udp_set_diffserv_for_dst(conn_impl->udp_sock, conn_impl->udp_family, dst, ds,
+		                         &conn_impl->qos_state);
 
 		ret = udp_sendto_family(conn_impl->udp_sock, conn_impl->udp_family, data, size, dst);
 		if (ret < 0)

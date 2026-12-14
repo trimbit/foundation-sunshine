@@ -24,7 +24,7 @@ typedef struct conn_impl {
 	int sock_family;
 	mutex_t mutex;
 	mutex_t send_mutex;
-	int send_ds;
+	udp_qos_state_t qos_state;
 	timestamp_t next_timestamp;
 	bool stopped;
 } conn_impl_t;
@@ -204,6 +204,7 @@ void conn_thread_cleanup(juice_agent_t *agent) {
 	JLOG_VERBOSE("Waiting for connection thread");
 	thread_join(conn_impl->thread, NULL);
 
+	udp_cleanup_diffserv(conn_impl->sock, &conn_impl->qos_state);
 	closesocket(conn_impl->sock);
 	mutex_destroy(&conn_impl->mutex);
 	mutex_destroy(&conn_impl->send_mutex);
@@ -250,13 +251,7 @@ int conn_thread_send(juice_agent_t *agent, const addr_record_t *dst, const char 
 
 	mutex_lock(&conn_impl->send_mutex);
 
-	if (conn_impl->send_ds >= 0 && conn_impl->send_ds != ds) {
-		JLOG_VERBOSE("Setting Differentiated Services field to 0x%X", ds);
-		if (udp_set_diffserv(conn_impl->sock, ds) == 0)
-			conn_impl->send_ds = ds;
-		else
-			conn_impl->send_ds = -1; // disable for next time
-	}
+	udp_set_diffserv_for_dst(conn_impl->sock, conn_impl->sock_family, dst, ds, &conn_impl->qos_state);
 
 	JLOG_VERBOSE("Sending datagram, size=%d", size);
 

@@ -17,6 +17,60 @@
 #include <string.h>
 #include <time.h>
 
+#ifdef _WIN32
+#include <qos2.h>
+#ifndef LOAD_LIBRARY_SEARCH_SYSTEM32
+#define LOAD_LIBRARY_SEARCH_SYSTEM32 0x00000800
+#endif
+
+typedef BOOL(WINAPI *pfn_QOSCreateHandle)(PQOS_VERSION, PHANDLE);
+typedef BOOL(WINAPI *pfn_QOSAddSocketToFlow)(HANDLE, SOCKET, PSOCKADDR, QOS_TRAFFIC_TYPE, DWORD, PQOS_FLOWID);
+typedef BOOL(WINAPI *pfn_QOSRemoveSocketFromFlow)(HANDLE, SOCKET, QOS_FLOWID, DWORD);
+
+static INIT_ONCE g_qwave_once = INIT_ONCE_STATIC_INIT;
+static HANDLE g_qwave_handle = NULL;
+static pfn_QOSAddSocketToFlow g_fn_QOSAddSocketToFlow = NULL;
+static pfn_QOSRemoveSocketFromFlow g_fn_QOSRemoveSocketFromFlow = NULL;
+
+static BOOL CALLBACK qwave_init_once_cb(PINIT_ONCE init_once, PVOID param, PVOID *context) {
+	(void)init_once;
+	(void)param;
+	(void)context;
+	HMODULE qwave = LoadLibraryExA("qwave.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+	if (!qwave) {
+		JLOG_DEBUG("qwave.dll is not available on this OS");
+		return TRUE;
+	}
+	pfn_QOSCreateHandle fn_create = NULL;
+	pfn_QOSAddSocketToFlow fn_add = NULL;
+	pfn_QOSRemoveSocketFromFlow fn_remove = NULL;
+	FARPROC p_create = GetProcAddress(qwave, "QOSCreateHandle");
+	FARPROC p_add = GetProcAddress(qwave, "QOSAddSocketToFlow");
+	FARPROC p_remove = GetProcAddress(qwave, "QOSRemoveSocketFromFlow");
+	memcpy(&fn_create, &p_create, sizeof(fn_create));
+	memcpy(&fn_add, &p_add, sizeof(fn_add));
+	memcpy(&fn_remove, &p_remove, sizeof(fn_remove));
+	if (!fn_create || !fn_add || !fn_remove) {
+		JLOG_WARN("qwave.dll is missing required exports");
+		FreeLibrary(qwave);
+		return TRUE;
+	}
+	QOS_VERSION ver;
+	ver.MajorVersion = 1;
+	ver.MinorVersion = 0;
+	HANDLE h = NULL;
+	if (!fn_create(&ver, &h) || !h) {
+		JLOG_WARN("QOSCreateHandle() failed, err=%lu", (unsigned long)GetLastError());
+		FreeLibrary(qwave);
+		return TRUE;
+	}
+	g_qwave_handle = h;
+	g_fn_QOSAddSocketToFlow = fn_add;
+	g_fn_QOSRemoveSocketFromFlow = fn_remove;
+	return TRUE;
+}
+#endif
+
 static struct addrinfo *find_family(struct addrinfo *ai_list, int family) {
 	struct addrinfo *ai = ai_list;
 	while (ai && ai->ai_family != family)
@@ -254,14 +308,25 @@ int udp_sendto_self(socket_t sock, const char *data, size_t size) {
 #endif
 }
 
+#if defined(__APPLE__) && defined(SO_NET_SERVICE_TYPE)
+static void udp_set_apple_service_type(socket_t sock, int ds) {
+	int dscp = (ds >> 2) & 0x3F;
+	int service_type = NET_SERVICE_TYPE_BE;
+	if (dscp >= 44) {
+		service_type = NET_SERVICE_TYPE_VO;
+	} else if (dscp >= 32) {
+		service_type = NET_SERVICE_TYPE_VI;
+	}
+	if (setsockopt(sock, SOL_SOCKET, SO_NET_SERVICE_TYPE, &service_type, sizeof(service_type)) < 0) {
+		JLOG_WARN("Setting SO_NET_SERVICE_TYPE failed, errno=%d", sockerrno);
+	}
+}
+#endif
+
 int udp_set_diffserv(socket_t sock, int ds) {
 #ifdef _WIN32
-	// IP_TOS has been intentionally broken on Windows in favor of a convoluted proprietary
-	// mechanism called qWave. Thank you Microsoft!
-	// TODO: Investigate if DSCP can be still set directly without administrator flow configuration.
 	(void)sock;
 	(void)ds;
-	JLOG_INFO("IP Differentiated Services are not supported on Windows");
 	return -1;
 #else
 	addr_record_t name;
@@ -274,6 +339,9 @@ int udp_set_diffserv(socket_t sock, int ds) {
 
 	switch (name.addr.ss_family) {
 	case AF_INET:
+#if defined(__APPLE__) && defined(SO_NET_SERVICE_TYPE)
+		udp_set_apple_service_type(sock, ds);
+#endif
 #ifdef IP_TOS
 		if (setsockopt(sock, IPPROTO_IP, IP_TOS, &ds, sizeof(ds)) < 0) {
 			JLOG_WARN("Setting IP ToS failed, errno=%d", sockerrno);
@@ -286,6 +354,9 @@ int udp_set_diffserv(socket_t sock, int ds) {
 #endif
 
 	case AF_INET6:
+#if defined(__APPLE__) && defined(SO_NET_SERVICE_TYPE)
+		udp_set_apple_service_type(sock, ds);
+#endif
 #ifdef IPV6_TCLASS
 		if (setsockopt(sock, IPPROTO_IPV6, IPV6_TCLASS, &ds, sizeof(ds)) < 0) {
 			JLOG_WARN("Setting IPv6 traffic class failed, errno=%d", sockerrno);
@@ -303,6 +374,107 @@ int udp_set_diffserv(socket_t sock, int ds) {
 	default:
 		return -1;
 	}
+#endif
+}
+
+int udp_set_diffserv_for_dst(socket_t sock, int sock_family, const addr_record_t *dst, int ds,
+                             udp_qos_state_t *state) {
+	if (!state || state->active_ds < 0)
+		return -1;
+#ifdef _WIN32
+	if (!dst)
+		return 0;
+	int dscp = (ds >> 2) & 0x3F;
+	if (dscp < 32)
+		return 0; // Only attach a QWAVE media flow for real-time video/audio packets
+	if (state->flow_id != 0 && state->has_dst && addr_record_is_equal(&state->active_dst, dst, true))
+		return 0;
+
+	InitOnceExecuteOnce(&g_qwave_once, qwave_init_once_cb, NULL, NULL);
+	if (!g_qwave_handle || !g_fn_QOSAddSocketToFlow) {
+		state->active_ds = -1;
+		return -1;
+	}
+
+	if (state->flow_id != 0) {
+		udp_cleanup_diffserv(sock, state);
+	}
+
+	if (sock_family == AF_UNSPEC)
+		sock_family = udp_get_family(sock);
+
+	addr_record_t tmp = *dst;
+	if (sock_family == AF_INET6)
+		addr_map_inet6_v4mapped(&tmp.addr, &tmp.len);
+
+	PSOCKADDR dest_addr = (PSOCKADDR)&tmp.addr;
+	int using_connect_hack = 0;
+	if (tmp.addr.ss_family == AF_INET6) {
+		const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)&tmp.addr;
+		if (IN6_IS_ADDR_V4MAPPED(&sin6->sin6_addr)) {
+			if (connect((SOCKET)sock, (PSOCKADDR)&tmp.addr, (int)tmp.len) == 0) {
+				using_connect_hack = 1;
+				dest_addr = NULL;
+			} else {
+				JLOG_WARN("qWAVE dual-stack connect() workaround failed, err=%d", WSAGetLastError());
+			}
+		}
+	}
+
+	QOS_FLOWID flow_id = 0;
+	BOOL ok = g_fn_QOSAddSocketToFlow(g_qwave_handle, (SOCKET)sock, dest_addr,
+	                                  QOSTrafficTypeAudioVideo, QOS_NON_ADAPTIVE_FLOW, &flow_id);
+	DWORD add_err = ok ? 0 : GetLastError();
+
+	if (using_connect_hack) {
+		struct sockaddr_in6 empty;
+		memset(&empty, 0, sizeof(empty));
+		empty.sin6_family = AF_INET6;
+		if (connect((SOCKET)sock, (PSOCKADDR)&empty, (int)sizeof(empty)) < 0) {
+			JLOG_WARN("qWAVE dual-stack disconnect failed, err=%d", WSAGetLastError());
+		}
+	}
+
+	if (!ok || flow_id == 0) {
+		JLOG_WARN("QOSAddSocketToFlow() failed, err=%lu", (unsigned long)add_err);
+		state->active_ds = -1;
+		return -1;
+	}
+
+	state->flow_id = (uint32_t)flow_id;
+	state->active_dst = *dst;
+	state->has_dst = 1;
+	state->active_ds = ds;
+	JLOG_DEBUG("Enabled Windows qWAVE AudioVideo QoS flow_id=%u", state->flow_id);
+	return 0;
+#else
+	(void)sock_family;
+	(void)dst;
+	if (state->active_ds == ds)
+		return 0;
+	JLOG_VERBOSE("Setting Differentiated Services field to 0x%X", ds);
+	if (udp_set_diffserv(sock, ds) == 0) {
+		state->active_ds = ds;
+		return 0;
+	}
+	state->active_ds = -1;
+	return -1;
+#endif
+}
+
+void udp_cleanup_diffserv(socket_t sock, udp_qos_state_t *state) {
+#ifdef _WIN32
+	if (!state || state->flow_id == 0)
+		return;
+	if (g_qwave_handle && g_fn_QOSRemoveSocketFromFlow) {
+		g_fn_QOSRemoveSocketFromFlow(g_qwave_handle, (SOCKET)0, (QOS_FLOWID)state->flow_id, 0);
+	}
+	(void)sock;
+	state->flow_id = 0;
+	state->has_dst = 0;
+#else
+	(void)sock;
+	(void)state;
 #endif
 }
 
