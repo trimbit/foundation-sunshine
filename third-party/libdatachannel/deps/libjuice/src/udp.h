@@ -27,7 +27,19 @@ int udp_sendto(socket_t sock, const char *data, size_t size, const addr_record_t
 int udp_sendto_family(socket_t sock, int sock_family, const char *data, size_t size,
                       const addr_record_t *dst);
 int udp_sendto_self(socket_t sock, const char *data, size_t size);
+typedef struct udp_qos_state {
+	int active_ds;
+#ifdef _WIN32
+	uint32_t flow_id;
+	addr_record_t active_dst;
+	int has_dst;
+#endif
+} udp_qos_state_t;
+
 int udp_set_diffserv(socket_t sock, int ds);
+int udp_set_diffserv_for_dst(socket_t sock, int sock_family, const addr_record_t *dst, int ds,
+                             udp_qos_state_t *state);
+void udp_cleanup_diffserv(socket_t sock, udp_qos_state_t *state);
 uint16_t udp_get_port(socket_t sock);
 int udp_get_family(socket_t sock); // AF_UNSPEC on failure
 int udp_get_bound_addr(socket_t sock, addr_record_t *record);
