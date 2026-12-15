@@ -308,6 +308,16 @@ int udp_sendto_self(socket_t sock, const char *data, size_t size) {
 #endif
 }
 
+static atomic(int) g_dscp_tagging_enabled = 1;
+
+void juice_set_dscp_tagging_enabled(int enabled) {
+	atomic_store(&g_dscp_tagging_enabled, enabled ? 1 : 0);
+}
+
+int juice_get_dscp_tagging_enabled(void) {
+	return atomic_load(&g_dscp_tagging_enabled);
+}
+
 #if defined(__APPLE__) && defined(SO_NET_SERVICE_TYPE)
 static void udp_set_apple_service_type(socket_t sock, int ds) {
 	int dscp = (ds >> 2) & 0x3F;
@@ -324,6 +334,9 @@ static void udp_set_apple_service_type(socket_t sock, int ds) {
 #endif
 
 int udp_set_diffserv(socket_t sock, int ds) {
+	if (!juice_get_dscp_tagging_enabled()) {
+		return 0;
+	}
 #ifdef _WIN32
 	(void)sock;
 	(void)ds;
@@ -381,6 +394,12 @@ int udp_set_diffserv_for_dst(socket_t sock, int sock_family, const addr_record_t
                              udp_qos_state_t *state) {
 	if (!state || state->active_ds < 0)
 		return -1;
+	if (!juice_get_dscp_tagging_enabled()) {
+#ifdef _WIN32
+		udp_cleanup_diffserv(sock, state);
+#endif
+		return 0;
+	}
 #ifdef _WIN32
 	if (!dst)
 		return 0;

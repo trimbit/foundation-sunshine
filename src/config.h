@@ -181,6 +181,7 @@ namespace config {
     std::string webrtc_port_range;
     std::string web_file_transfer_dir;
     bool web_files_allow_home = false;
+    bool dscp_tagging = true;
   };
 
   // Sleep mode options for PC sleep command

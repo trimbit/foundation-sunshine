@@ -28,6 +28,17 @@ namespace lumen_ext {
     return is_redacted_config_key(name) || is_readonly_config_key(name);
   }
 
+  inline bool
+  parse_bool_config_value(std::string_view value) {
+    std::string lower(value);
+    for (char &c : lower) {
+      if (c >= 'A' && c <= 'Z') {
+        c = static_cast<char>(c - 'A' + 'a');
+      }
+    }
+    return lower == "enabled" || lower == "true" || lower == "1" || lower == "yes" || lower == "on";
+  }
+
   inline void
   log_and_apply_stream_config(
     std::unordered_map<std::string, std::string> &vars,
@@ -46,6 +57,18 @@ namespace lumen_ext {
       vars.erase(it);
     };
 
+    auto take_bool = [&](const std::string &key, bool &target) {
+      auto it = vars.find(key);
+      if (it == vars.end()) {
+        return;
+      }
+      const bool val = parse_bool_config_value(it->second);
+      BOOST_LOG(info) << "config: '"sv << key << "' = "sv << (val ? "enabled"sv : "disabled"sv);
+      modified_settings[key] = val ? "enabled"s : "disabled"s;
+      target = val;
+      vars.erase(it);
+    };
+
     take_string("webrtc_ice_servers", config::stream.webrtc_ice_servers);
     take_string("webrtc_turn_username", config::stream.webrtc_turn_username);
     take_string("webrtc_turn_password", config::stream.webrtc_turn_password);
@@ -53,19 +76,8 @@ namespace lumen_ext {
     take_string("webrtc_port_range", config::stream.webrtc_port_range);
     take_string("web_file_transfer_dir", config::stream.web_file_transfer_dir);
 
-    if (auto it = vars.find("web_files_allow_home"); it != vars.end()) {
-      std::string lower = it->second;
-      for (char &c : lower) {
-        if (c >= 'A' && c <= 'Z') {
-          c = static_cast<char>(c - 'A' + 'a');
-        }
-      }
-      const bool val = (lower == "enabled" || lower == "true" || lower == "1" || lower == "yes" || lower == "on");
-      BOOST_LOG(info) << "config: 'web_files_allow_home' = "sv << (val ? "enabled"sv : "disabled"sv);
-      modified_settings["web_files_allow_home"] = val ? "enabled"s : "disabled"s;
-      config::stream.web_files_allow_home = val;
-      vars.erase(it);
-    }
+    take_bool("web_files_allow_home", config::stream.web_files_allow_home);
+    take_bool("dscp_tagging", config::stream.dscp_tagging);
   }
 
   inline void
