@@ -35,6 +35,7 @@ namespace video {
     std::chrono::milliseconds input_active_hold { 2000 };
     float micro_dirty_area_threshold { 0.02f };
     std::chrono::milliseconds micro_motion_probe_max { 1000 };
+    std::chrono::milliseconds micro_pframe_confirm_hold { 500 };
   };
 
   /**
@@ -85,10 +86,15 @@ namespace video {
   [[nodiscard]] inline std::size_t
   compute_micro_pframe_byte_threshold(int width, int height, int bitrate_kbps, double target_fps) noexcept {
     constexpr std::size_t kMinThresholdBytes = 512;
+    // Cap the pixel-scaled ceiling at 1200 B: a tiny UI spinner on a static desktop stays a few
+    // hundred bytes regardless of display resolution (static CTUs use skip blocks), whereas an
+    // uncapped or overly generous ceiling (~1.25-5 KB, 2.5-10 KB wake) falsely traps real dark
+    // HEVC/AV1 VBR cinema scenes and smooth 4K animations in 5 FPS micro-idle throttling.
+    constexpr double kMaxPixelCapBytes = 1200.0;
     const double pixels = static_cast<double>(std::max(width, 1)) * static_cast<double>(std::max(height, 1));
-    // ~0.0048 bits/pixel (~708B at 1422x830, ~1244B at 1080p) covers small animated icons/spinners
-    // while staying well below active video/scrolling P-frames.
-    const double pixel_cap = pixels * 0.0006;
+    // ~0.0032 bits/pixel (~512B at 1422x830, ~829B at 1080p, 1200B cap at 1440p/4K) covers tiny
+    // animated icons/spinners while staying below active dark-scene video/scrolling P-frames.
+    const double pixel_cap = std::min(pixels * 0.0004, kMaxPixelCapBytes);
 
     double threshold = pixel_cap;
     if (bitrate_kbps > 0 && target_fps > 0.0) {
@@ -245,22 +251,33 @@ namespace video {
       constexpr std::size_t kSmallPframeConfirmCount = 6;
       if (input_active || dirty_was_micro || micro_threshold_bytes == 0) {
         _consecutive_small_pframes = 0;
+        _small_pframe_streak_start.reset();
         _bitstream_micro_idle = false;
         return;
       }
 
-      // Once in bitstream micro-idle, probes run at 1-5 FPS so a tiny spinner accumulates a slightly
-      // larger delta per encoded frame. Use a 2x wake ceiling for hysteresis while still waking on the
-      // first substantial P-frame (scrolling, video playback, window switches).
-      const std::size_t wake_threshold_bytes = (micro_threshold_bytes <= (std::numeric_limits<std::size_t>::max() / 2)) ?
-                                                 (micro_threshold_bytes * 2) :
-                                                 micro_threshold_bytes;
+      // Once in bitstream micro-idle, probes run at 1-5 FPS so a stationary tiny spinner may
+      // produce a slightly larger P-frame. Use a 1.5x wake ceiling for hysteresis without trapping
+      // low-bitrate dark cinema openings or smooth animations at 5 FPS.
+      const std::size_t half_threshold = micro_threshold_bytes / 2;
+      const std::size_t wake_threshold_bytes = (micro_threshold_bytes <= (std::numeric_limits<std::size_t>::max() - half_threshold)) ?
+                                                 (micro_threshold_bytes + half_threshold) :
+                                                 std::numeric_limits<std::size_t>::max();
       const std::size_t effective_limit = _bitstream_micro_idle ? wake_threshold_bytes : micro_threshold_bytes;
 
       if (bytes <= effective_limit) {
         if (!_bitstream_micro_idle) {
+          if (_consecutive_small_pframes == 0) {
+            _small_pframe_streak_start = now;
+          }
           ++_consecutive_small_pframes;
-          if (_consecutive_small_pframes >= kSmallPframeConfirmCount) {
+          // Require BOTH >=6 consecutive small P-frames AND a sustained duration (default 500ms)
+          // so brief post-scene-cut QP dips or dark transitions at 60-144Hz never falsely latch
+          // bitstream micro-idle during active streaming.
+          const bool hold_satisfied =
+            _pacing.micro_pframe_confirm_hold.count() <= 0 ||
+            (_small_pframe_streak_start && (now - *_small_pframe_streak_start) >= _pacing.micro_pframe_confirm_hold);
+          if (_consecutive_small_pframes >= kSmallPframeConfirmCount && hold_satisfied) {
             _bitstream_micro_idle = true;
           }
         }
@@ -268,6 +285,7 @@ namespace video {
       else {
         const bool was_micro_idle = _bitstream_micro_idle;
         _consecutive_small_pframes = 0;
+        _small_pframe_streak_start.reset();
         _bitstream_micro_idle = false;
         if (was_micro_idle) {
           _last_active_time = now;
@@ -356,6 +374,7 @@ namespace video {
     std::optional<std::chrono::steady_clock::time_point> _last_active_time;
     std::optional<std::chrono::steady_clock::time_point> _next_allowed_duplicate;
     std::deque<std::chrono::steady_clock::time_point> _recent_motion_frames;
+    std::optional<std::chrono::steady_clock::time_point> _small_pframe_streak_start;
     std::size_t _consecutive_small_pframes { 0 };
     bool _bitstream_micro_idle { false };
     double _fps_cap_fps { 0.0 };

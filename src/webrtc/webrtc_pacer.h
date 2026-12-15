@@ -30,27 +30,39 @@ namespace webrtc {
 
   /// Small frames up to this byte size transmit immediately with zero sleeps.
   constexpr std::size_t kWebRtcPacerUnpacedThresholdBytes = 24 * 1024;
-  /// Upper cap on the proportional unpaced threshold (1.5 * avg_frame_bytes) on loss-free paths.
-  constexpr std::size_t kWebRtcPacerCleanPathMaxUnpacedBytes = 128 * 1024;
-  /// Target burst chunk size (~24 KB) for paced video frames and large RTX bursts.
-  constexpr std::size_t kWebRtcPacerTargetChunkBytes = 24 * 1024;
-  /// Latency target; very large frames must still respect the wire-rate ceiling.
-  constexpr std::chrono::milliseconds kWebRtcPacerMaxFrameSpread {50};
+  /// Upper cap on the proportional unpaced threshold (2.0 * avg_frame_bytes) on loss-free paths.
+  /// Paired with back-to-back >64 KB wire-ceiling spacing (<= 1.5ms clean) in pacer_loop().
+  constexpr std::size_t kWebRtcPacerCleanPathMaxUnpacedBytes = 256 * 1024;
+  /// Upper cap on the proportional unpaced threshold (1.25 * avg_frame_bytes) on lossy paths so
+  /// steady-state high-bitrate LAN P-frames never starve under transient loss while WAN stays <= 24 KB.
+  constexpr std::size_t kWebRtcPacerLossyMaxUnpacedBytes = 192 * 1024;
+  /// Target burst chunk size on loss-free paths (32 KB, <= 64 KB Windows SO_SNDBUF batch bound).
+  constexpr std::size_t kWebRtcPacerTargetChunkBytes = 32 * 1024;
+  /// Target burst chunk size on lossy paths and RTX bursts (~24 KB, <= unpaced threshold).
+  constexpr std::size_t kWebRtcPacerLossyTargetChunkBytes = 24 * 1024;
+  /// Monster-IDR spread cap; very large frames must still respect the wire-rate ceiling.
+  constexpr std::chrono::milliseconds kWebRtcPacerMaxFrameSpread {25};
   /// Proportional burst multipliers relative to target video bitrate (no hardcoded WAN floor).
   constexpr std::uint64_t kWebRtcPacerCleanBurstMultiplier = 8;
-  constexpr std::uint64_t kWebRtcPacerLossyBurstMultiplier = 4;
-  /// Wire-rate ceilings for Wi-Fi/1GbE safety; low-bitrate links scale below these proportionally.
-  constexpr std::uint64_t kWebRtcPacerCleanMaxWireRateBps = 700'000'000ULL;
-  constexpr std::uint64_t kWebRtcPacerLossyMaxWireRateBps = 350'000'000ULL;
+  constexpr std::uint64_t kWebRtcPacerLossyBurstMultiplier = 5;
+  /// Wire-rate ceilings for Wi-Fi/1GbE safety; lossy ceiling scales proportionally between 350-750 Mbps.
+  constexpr std::uint64_t kWebRtcPacerCleanMaxWireRateBps = 900'000'000ULL;
+  constexpr std::uint64_t kWebRtcPacerLossyMinWireRateBps = 350'000'000ULL;
+  constexpr std::uint64_t kWebRtcPacerLossyMaxWireRateBps = 750'000'000ULL;
   /// Upper cap on remaining bytes safe to flush unpaced when preempted by a queued next frame.
   constexpr std::size_t kWebRtcPacerPreemptFlushBytes = 128 * 1024;
-  /// Minimum interval between paced chunks to avoid OS timer coalescing jitter.
-  constexpr std::chrono::microseconds kWebRtcPacerMinChunkInterval {400};
+  /// Minimum interval between paced chunks (>= 500us Windows high-res waitable timer quantum).
+  constexpr std::chrono::microseconds kWebRtcPacerMinChunkInterval {500};
   /// Skip wait_until() when remaining wait is below this threshold (~OS wakeup overhead).
   constexpr std::chrono::microseconds kWebRtcPacerMinSleepDuration {150};
-  /// Warmup duration and post-loss hold window before classifying the path as loss-free.
-  constexpr std::chrono::seconds kWebRtcPacerCleanWarmupDuration {1};
-  constexpr std::chrono::seconds kWebRtcPacerCleanHoldDuration {10};
+  /// Warmup duration (0s: start clean until confirmed congestion) and fast post-loss recovery window (2s).
+  constexpr std::chrono::seconds kWebRtcPacerCleanWarmupDuration {0};
+  constexpr std::chrono::seconds kWebRtcPacerCleanHoldDuration {2};
+  /// Congestion hysteresis thresholds: ignore isolated tiny NACK blips; enter lossy mode only on
+  /// >= 2 NACK feedback events within 1.0s, a single NACK >= 64 seqs, or >= 2.0% RR/stats loss.
+  constexpr std::chrono::milliseconds kWebRtcPacerLossConfirmWindow {1000};
+  constexpr std::size_t kWebRtcPacerLossBurstNackSeqs = 64;
+  constexpr double kWebRtcPacerLossPctThreshold = 2.0;
   /// Slow-frame diagnostic log threshold and rate-limit interval.
   constexpr std::chrono::microseconds kWebRtcPacerSlowFrameLogThreshold {4000};
   constexpr std::chrono::seconds kWebRtcPacerSlowFrameLogInterval {2};
@@ -78,12 +90,15 @@ namespace webrtc {
    * - Single-packet frames, small frames (<= effective unpaced threshold), or frames within the
    *   proportional preemption budget when a next frame is already queued send immediately.
    * - On confirmed zero-loss paths (`loss_free_path == true`), raises the unpaced threshold to
-   *   `clamp(1.5 * avg_frame_bytes, unpaced_threshold_bytes, kWebRtcPacerCleanPathMaxUnpacedBytes)`
-   *   so steady LAN frames avoid wakeup jitter while low-bitrate WAN streams stay bounded at 24 KB.
+   *   `clamp(2.0 * avg_frame_bytes, unpaced_threshold_bytes, kWebRtcPacerCleanPathMaxUnpacedBytes)`
+   *   so steady high-bitrate LAN frames (up to 4K120 150 Mbps) send with zero timer jitter while
+   *   low-bitrate WAN streams stay bounded at 24 KB.
    * - Pacing rate scales proportionally with target bitrate (`8x` clean / `4x` lossy) capped by
-   *   the Wi-Fi/1GbE wire-rate ceilings (`700 Mbps` clean / `350 Mbps` lossy), with no hardcoded
+   *   the Wi-Fi/1GbE wire-rate ceilings (`900 Mbps` clean / `350 Mbps` lossy), with no hardcoded
    *   high-bitrate floor that would blast low-bitrate WAN/cellular links.
-   * - Target a 50ms spread unless serialization at the ceiling requires more time.
+   * - Clean paths bound spread to `min(max_frame_spread, frame_interval / 2)` (still respecting
+   *   proportional WAN safety <= 16x target and wire ceilings); monster IDRs cap at 25 ms unless
+   *   serialization at the wire ceiling requires more time.
    */
   [[nodiscard]] webrtc_pacer_plan_t plan_webrtc_frame_pacing(
     std::size_t packet_count,
@@ -93,8 +108,35 @@ namespace webrtc {
     bool next_frame_waiting,
     std::size_t unpaced_threshold_bytes = kWebRtcPacerUnpacedThresholdBytes,
     std::chrono::microseconds max_frame_spread = std::chrono::duration_cast<std::chrono::microseconds>(kWebRtcPacerMaxFrameSpread),
-    bool loss_free_path = false
+    bool loss_free_path = false,
+    bool is_idr = false
   ) noexcept;
+
+  /**
+   * @brief Compute the bitrate-proportional lossy wire-rate ceiling (350-750 Mbps).
+   */
+  [[nodiscard]] std::uint64_t webrtc_lossy_wire_rate_ceiling_bps(int target_video_bitrate_kbps) noexcept;
+
+  /**
+   * @brief Congestion hysteresis tracker for clean vs. lossy pacer mode transitions.
+   *
+   * Prevents a single transient NACK (e.g. 1-3 packets) from snapping high-bitrate LAN streams
+   * into lossy pacing: enters lossy mode only on >= 2 NACK feedback events within 1.0s, a single
+   * NACK >= 64 seqs, or >= 2.0% RR/stats loss, and recovers after 2.0s of clean delivery.
+   */
+  class webrtc_loss_state_t {
+  public:
+    void on_nack(std::chrono::steady_clock::time_point now, std::size_t seq_count) noexcept;
+    void on_loss_pct(std::chrono::steady_clock::time_point now, double loss_pct) noexcept;
+    [[nodiscard]] bool is_loss_free(std::chrono::steady_clock::time_point now) const noexcept;
+    void reset() noexcept;
+
+  private:
+    void confirm_loss(std::int64_t now_ns) noexcept;
+
+    std::atomic<std::int64_t> last_nack_event_ns_ {0};
+    std::atomic<std::int64_t> last_confirmed_loss_ns_ {0};
+  };
 
   /**
    * @brief Compute the wire pacing rate (bps) for RTX bursts sharing pacer_thread_'s wire budget.

@@ -3850,7 +3850,13 @@ namespace video {
         config.height,
         active_bitrate_kbps,
         stepped_idle_pacing.target_fps);
+      const bool was_micro_idle = stepped_idle_pacer.is_bitstream_micro_idle();
       stepped_idle_pacer.on_encoded_pframe_size(now, bytes, threshold, input_active, false);
+      const bool now_micro_idle = stepped_idle_pacer.is_bitstream_micro_idle();
+      if (now_micro_idle != was_micro_idle) {
+        BOOST_LOG(info) << "Video: bitstream micro-idle "sv << (now_micro_idle ? "entered"sv : "exited"sv)
+                        << " (pframe="sv << bytes << "B, threshold="sv << threshold << "B)"sv;
+      }
     };
 
     using image_pop_result_t = decltype(images->pop(0ms));

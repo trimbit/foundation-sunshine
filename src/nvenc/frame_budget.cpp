@@ -4,6 +4,7 @@
  */
 #include "frame_budget.h"
 
+#include <algorithm>
 #include <mutex>
 
 namespace nvenc {
@@ -19,10 +20,20 @@ namespace nvenc {
     constexpr double encode_ms_per_mpix[8] = { 0.0, 0.7, 0.8, 0.9, 1.0, 1.1, 1.2, 1.4 };
 
     /**
-     * Fraction of the frame interval we allow encoding to consume. The rest of the
-     * budget belongs to capture, game render and network transmission.
+     * Fraction of the frame interval we allow encoding to consume, capped at 6.5 ms for
+     * interactive low-latency streaming. At 60 Hz (16.67 ms), capture + transport + decode +
+     * present already consume ~8-10 ms, so letting 4K60 NVENC spend 8-10 ms in P4+two-pass
+     * pushes total latency past one full 60 Hz VSync (+16.67 ms cliff).
      */
     constexpr double frame_budget_utilization = 0.65;
+    constexpr double frame_budget_max_ms = 6.5;
+
+    /**
+     * Conservative per-frame encode time multiplier for NVENC two-pass (quarter/full resolution).
+     * When single-pass estimated encode time leaves < 25% headroom below budget_ms, disabling
+     * two-pass avoids breaching the frame budget on single-engine 4K60/4K120 streams.
+     */
+    constexpr double two_pass_latency_multiplier = 1.25;
 
     /**
      * Throughput multiplier when the GPU exposes more than one NVENC engine
@@ -50,7 +61,7 @@ namespace nvenc {
 
     verdict.configured_preset = configured_preset;
     verdict.effective_preset = configured_preset;
-    verdict.budget_ms = 1000.0 / fps * frame_budget_utilization;
+    verdict.budget_ms = std::min(1000.0 / fps * frame_budget_utilization, frame_budget_max_ms);
 
     const double mpix = static_cast<double>(width) * height / 1e6;
     const double speedup = num_engines > 1 ? multi_engine_speedup : 1.0;
@@ -74,10 +85,15 @@ namespace nvenc {
     if (verdict.estimated_ms > verdict.budget_ms) {
       verdict.budget_exceeded_at_floor = true;
     }
+    if (verdict.budget_exceeded_at_floor ||
+        verdict.estimated_ms * two_pass_latency_multiplier > verdict.budget_ms) {
+      verdict.disable_two_pass = true;
+    }
     if (!guard_enabled) {
       // Guard disabled: the configured preset stands; still report the budget
       // numbers so the config API describes the session truthfully.
       verdict.clamped = false;
+      verdict.disable_two_pass = false;
       verdict.effective_preset = verdict.configured_preset;
       verdict.estimated_ms = verdict.configured_estimated_ms;
     }

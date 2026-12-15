@@ -99,8 +99,12 @@ bool DtlsSrtpTransport::sendMedia(message_ptr message) {
 
 	// srtp_protect() and srtp_protect_rtcp() assume that they can write SRTP_MAX_TRAILER_LEN (for
 	// the authentication tag) into the location in memory immediately following the RTP packet.
-	// Copy instead of resizing so we don't interfere with media handlers keeping references
-	message = make_message(size + SRTP_MAX_TRAILER_LEN, message);
+	// Protect in-place when this message is uniquely owned; copy only if a media handler kept a ref.
+	if (message.use_count() == 1) {
+		message->resize(size + SRTP_MAX_TRAILER_LEN);
+	} else {
+		message = make_message(size + SRTP_MAX_TRAILER_LEN, message);
+	}
 
 	if (IsRtcp(*message)) { // Demultiplex RTCP and RTP using payload type
 		if (srtp_err_status_t err = srtp_protect_rtcp(mSrtpOut, message->data(), &size)) {
@@ -131,7 +135,7 @@ bool DtlsSrtpTransport::sendMedia(message_ptr message) {
 		message->dscp = 36; // AF42: Assured Forwarding class 4, medium drop probability
 	}
 
-	return Transport::outgoing(message); // bypass DTLS DSCP marking
+	return Transport::outgoing(std::move(message)); // bypass DTLS DSCP marking
 }
 
 void DtlsSrtpTransport::recvMedia(message_ptr message) {

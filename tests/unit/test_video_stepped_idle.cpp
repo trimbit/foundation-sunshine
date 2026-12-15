@@ -250,9 +250,15 @@ TEST(DuplicateFramePacerTest, FullSurfaceTinyPframeSpinnerThrottlesAndWakesOnLar
 }
 
 TEST(DuplicateFramePacerTest, HighRefreshLowBitrateThresholdCoversMicroMotion) {
+  const auto threshold_1080p_60hz_30m = video::compute_micro_pframe_byte_threshold(1920, 1080, 30000, 60.0);
+  EXPECT_GE(threshold_1080p_60hz_30m, 700u);
+  EXPECT_LE(threshold_1080p_60hz_30m, 900u);
+
   const auto threshold_1440p_144hz_5m = video::compute_micro_pframe_byte_threshold(2560, 1440, 5000, 144.0);
-  EXPECT_GE(threshold_1440p_144hz_5m, 1800u);
-  EXPECT_LE(threshold_1440p_144hz_5m, 2300u);
+  EXPECT_EQ(threshold_1440p_144hz_5m, 1200u);
+
+  const auto threshold_4k_120hz_150m = video::compute_micro_pframe_byte_threshold(3840, 2160, 150000, 120.0);
+  EXPECT_EQ(threshold_4k_120hz_150m, 1200u);
 
   const auto threshold_1440p_144hz_1m = video::compute_micro_pframe_byte_threshold(2560, 1440, 1000, 144.0);
   EXPECT_EQ(threshold_1440p_144hz_1m, 512u);
@@ -267,24 +273,65 @@ TEST(DuplicateFramePacerTest, BitstreamMicroIdleHysteresisAvoidsBounceAndWakesOn
   const auto t0 = steady_clock::time_point {};
   pacer.on_frame_encoded(t0, true, true);
 
+  // Brief 80ms burst of small P-frames must NOT latch micro-idle (500ms confirm hold).
   for (int i = 1; i <= 8; ++i) {
     const auto now = t0 + milliseconds(i * 10);
     pacer.on_frame_encoded(now, true, !pacer.is_micro_update_frame(1.0f, false));
-    pacer.on_encoded_pframe_size(now, 1400, threshold, false, false);
+    pacer.on_encoded_pframe_size(now, 800, threshold, false, false);
+  }
+  EXPECT_FALSE(pacer.is_bitstream_micro_idle());
+
+  // Sustained >=500ms of tiny P-frames confirms bitstream micro-idle.
+  for (int ms = 100; ms <= 600; ms += 50) {
+    const auto now = t0 + milliseconds(ms);
+    pacer.on_frame_encoded(now, true, !pacer.is_micro_update_frame(1.0f, false));
+    pacer.on_encoded_pframe_size(now, 800, threshold, false, false);
   }
   EXPECT_TRUE(pacer.is_bitstream_micro_idle());
 
+  // 1.25x threshold stays in micro-idle (within 1.5x wake hysteresis).
   const auto t_probe = t0 + milliseconds(12000);
   pacer.on_frame_encoded(t_probe, true, false);
-  pacer.on_encoded_pframe_size(t_probe, threshold + threshold / 2, threshold, false, false);
+  pacer.on_encoded_pframe_size(t_probe, threshold + threshold / 4, threshold, false, false);
   EXPECT_TRUE(pacer.is_bitstream_micro_idle());
   EXPECT_TRUE(pacer.should_throttle_real_frame(t_probe + milliseconds(50), 1.0f, false));
 
+  // Exceeding 1.5x threshold wakes immediately.
   const auto t_wake = t_probe + milliseconds(1000);
   pacer.on_frame_encoded(t_wake, true, false);
-  pacer.on_encoded_pframe_size(t_wake, threshold * 2 + 100, threshold, false, false);
+  pacer.on_encoded_pframe_size(t_wake, threshold + threshold / 2 + 100, threshold, false, false);
   EXPECT_FALSE(pacer.is_bitstream_micro_idle());
   EXPECT_FALSE(pacer.should_throttle_real_frame(t_wake + milliseconds(10), 1.0f, false));
+}
+
+TEST(DuplicateFramePacerTest, DarkCinemaOpeningAndSmooth4kDoNotTriggerMicroIdle) {
+  using namespace std::chrono;
+  // 1080p60 dark cinema opening (~0.5-0.6 Mbps HEVC VBR -> ~1050-1250 B/frame) must never throttle.
+  const auto pacing60 = video::compute_min_fps_pacing(0.0, 60);
+  video::duplicate_frame_pacer_t pacer60 { pacing60 };
+  const auto thresh1080 = video::compute_micro_pframe_byte_threshold(1920, 1080, 30000, 60.0);
+  const auto t0 = steady_clock::time_point {};
+  pacer60.on_frame_encoded(t0, true, true);
+  for (int i = 1; i <= 120; ++i) {
+    const auto now = t0 + milliseconds(i * 16);
+    pacer60.on_frame_encoded(now, true, true);
+    pacer60.on_encoded_pframe_size(now, 1050, thresh1080, false, false);
+  }
+  EXPECT_FALSE(pacer60.is_bitstream_micro_idle());
+  EXPECT_FALSE(pacer60.should_throttle_real_frame(t0 + milliseconds(2500), -1.0f, false));
+
+  // 4K120 smooth animation (~2.4 Mbps HEVC VBR -> ~2500 B/frame) must never throttle.
+  const auto pacing120 = video::compute_min_fps_pacing(0.0, 120);
+  video::duplicate_frame_pacer_t pacer120 { pacing120 };
+  const auto thresh4k = video::compute_micro_pframe_byte_threshold(3840, 2160, 150000, 120.0);
+  pacer120.on_frame_encoded(t0, true, true);
+  for (int i = 1; i <= 240; ++i) {
+    const auto now = t0 + milliseconds(i * 8);
+    pacer120.on_frame_encoded(now, true, true);
+    pacer120.on_encoded_pframe_size(now, 2500, thresh4k, false, false);
+  }
+  EXPECT_FALSE(pacer120.is_bitstream_micro_idle());
+  EXPECT_FALSE(pacer120.should_throttle_real_frame(t0 + milliseconds(2500), -1.0f, false));
 }
 
 TEST(DuplicateFramePacerTest, SessionFpsCapThrottlesAndClearsCleanly) {

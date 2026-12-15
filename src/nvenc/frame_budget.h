@@ -18,6 +18,7 @@ namespace nvenc {
   struct frame_budget_verdict {
     bool clamped = false;  ///< Effective preset had to be lowered to fit the budget.
     bool budget_exceeded_at_floor = false;  ///< Even P1 does not fit the allotted budget.
+    bool disable_two_pass = false;  ///< Two-pass overhead (~25%) would exceed the allotted encode budget.
     int configured_preset = 0;
     int effective_preset = 0;
     int width = 0;

@@ -104,7 +104,9 @@ namespace abr {
     int consecutive_high_loss = 0;
     int stable_ticks = 0;
     static constexpr int FALLBACK_INTERVAL_SECONDS = 3;
+    static constexpr int EMERGENCY_DROP_COOLDOWN_MS = 1000;
     std::chrono::steady_clock::time_point last_fallback_time;
+    std::chrono::steady_clock::time_point last_emergency_drop_time {};
 
     /// LLM trigger flags
     bool app_changed = false;         ///< Foreground app changed since last LLM call

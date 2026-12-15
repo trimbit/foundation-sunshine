@@ -1211,6 +1211,8 @@ namespace webrtc {
           const auto type = json_string_or(msg, "type");
           if (type == "idr") {
             request_idr_throttled();
+          } else if (type == "first_frame") {
+            on_startup_client_confirmed();
           } else if (type == "resize") {
             const int req_w = json_int_or(msg, "width", 0);
             const int req_h = json_int_or(msg, "height", 0);
@@ -1387,9 +1389,7 @@ namespace webrtc {
               last_stats_rtt_ms_.store(stats.rtt_ms, std::memory_order_relaxed);
             }
             const auto now = std::chrono::steady_clock::now();
-            if (stats.loss_pct > 0.0) {
-              mark_loss_event(now);
-            }
+            loss_state_.on_loss_pct(now, stats.loss_pct);
             if (last_stats_log_ == std::chrono::steady_clock::time_point {} || (now - last_stats_log_) >= 5s) {
               last_stats_log_ = now;
               const auto max_span_us = pacer_window_max_span_us_.exchange(0, std::memory_order_relaxed);
@@ -1670,7 +1670,7 @@ namespace webrtc {
         nack_seqs_received_.fetch_add(seqs.size(), std::memory_order_relaxed);
 
         const auto now = std::chrono::steady_clock::now();
-        mark_loss_event(now);
+        loss_state_.on_nack(now, seqs.size());
         const auto rate = webrtc_rtx_pacing_rate_bps(target_video_bitrate_kbps_.load(std::memory_order_relaxed));
         std::size_t misses = 0;
         bool wake = false;
@@ -1702,9 +1702,7 @@ namespace webrtc {
           return;
         }
         const auto now = std::chrono::steady_clock::now();
-        if (rr.fraction_lost > 0) {
-          mark_loss_event(now);
-        }
+        loss_state_.on_loss_pct(now, fast_abr_tracker_t::rr_fraction_loss_pct(rr.fraction_lost));
         evaluate_fast_abr(now, &rr);
       }
 
@@ -1846,27 +1844,8 @@ namespace webrtc {
         }
       }
 
-      void mark_loss_event(std::chrono::steady_clock::time_point now) noexcept {
-        const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count();
-        last_loss_event_ns_.store(ns, std::memory_order_relaxed);
-      }
-
       [[nodiscard]] bool is_loss_free_path(std::chrono::steady_clock::time_point now) const noexcept {
-        const auto first_ns = first_video_frame_sent_ns_.load(std::memory_order_relaxed);
-        if (first_ns == 0) {
-          return false;
-        }
-        const auto now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count();
-        const auto warmup_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(kWebRtcPacerCleanWarmupDuration).count();
-        if ((now_ns - first_ns) < warmup_ns) {
-          return false;
-        }
-        const auto last_ns = last_loss_event_ns_.load(std::memory_order_relaxed);
-        if (last_ns == 0) {
-          return true;
-        }
-        const auto hold_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(kWebRtcPacerCleanHoldDuration).count();
-        return (now_ns - last_ns) >= hold_ns;
+        return loss_state_.is_loss_free(now);
       }
 
       static void update_atomic_max(std::atomic<std::uint64_t> &target, std::uint64_t value) noexcept {
@@ -1885,18 +1864,24 @@ namespace webrtc {
 
         // Never wait with a packet removed from the queue. Recovery can invalidate
         // the entire generation until the instant a retransmit is submitted.
-        auto wait_for_wire = [this, &wire_next_send]() {
+        // When `allow_preempt` is true, wake immediately if a newer video frame arrives
+        // so preemption can flush the tail without sleeping through the full timer.
+        auto wait_for_wire = [this, &wire_next_send](bool allow_preempt) {
+          if (allow_preempt && pacer_queued_frames_.load(std::memory_order_acquire) > 0) {
+            return pacer_running_.load(std::memory_order_acquire);
+          }
           if (wire_next_send > std::chrono::steady_clock::now() + kWebRtcPacerMinSleepDuration) {
             std::unique_lock lock {pacer_mutex_};
-            pacer_waiter_.wait_until(lock, wire_next_send, [this]() {
-              return !pacer_running_.load(std::memory_order_acquire);
+            pacer_waiter_.wait_until(lock, wire_next_send, [this, allow_preempt]() {
+              return !pacer_running_.load(std::memory_order_acquire) ||
+                     (allow_preempt && pacer_queued_frames_.load(std::memory_order_acquire) > 0);
             });
           }
           return pacer_running_.load(std::memory_order_acquire);
         };
 
         auto send_rtx_chunk = [this, &wire_next_send, &wait_for_wire]() {
-          if (!wait_for_wire()) {
+          if (!wait_for_wire(false)) {
             return;
           }
           const auto rate = webrtc_rtx_pacing_rate_bps(target_video_bitrate_kbps_.load(std::memory_order_relaxed));
@@ -1999,16 +1984,20 @@ namespace webrtc {
           }
 
           const auto frame_send_start = std::chrono::steady_clock::now();
+          const auto frame_interval = streaming::video_frame_interval(static_cast<double>(std::max(cfg_.target_fps, 1)));
           const bool waiting_now = next_frame_waiting || (pacer_queued_frames_.load(std::memory_order_acquire) > 0);
+          const int target_bitrate_kbps = target_video_bitrate_kbps_.load(std::memory_order_relaxed);
+          const bool loss_free_path = is_loss_free_path(frame_send_start);
           const auto plan = plan_webrtc_frame_pacing(
             packets.size(),
             total_wire_bytes,
-            target_video_bitrate_kbps_.load(std::memory_order_relaxed),
+            target_bitrate_kbps,
             cfg_.target_fps,
             waiting_now,
             kWebRtcPacerUnpacedThresholdBytes,
             std::chrono::duration_cast<std::chrono::microseconds>(kWebRtcPacerMaxFrameSpread),
-            is_loss_free_path(frame_send_start)
+            loss_free_path,
+            frame.is_idr
           );
 
           std::size_t bytes_sent = 0;
@@ -2017,6 +2006,32 @@ namespace webrtc {
           bool sent_any = false;
           std::uint64_t frame_wait_us = 0;
           std::uint64_t frame_send_us = 0;
+
+          constexpr std::size_t kBackToBackBurstSpacingThresholdBytes = 64 * 1024;
+          const auto burst_spacing_cap = loss_free_path ? std::chrono::microseconds {1500} : std::chrono::microseconds {3000};
+          const std::uint64_t burst_wire_ceiling_bps =
+            loss_free_path ? kWebRtcPacerCleanMaxWireRateBps : webrtc_lossy_wire_rate_ceiling_bps(target_bitrate_kbps);
+
+          if (!plan.paced) {
+            // Unpaced frames skip general paced-frame carryover, except when a large (>64 KB)
+            // frame follows immediately after another large unpaced/preempted burst: honor its
+            // bounded wire-ceiling spacing (<=1.5ms clean / <=3.0ms lossy, 0.00ms at steady cadence).
+            if (total_wire_bytes > kBackToBackBurstSpacingThresholdBytes &&
+                wire_next_send > frame_send_start) {
+              const auto burst_wait_start = std::chrono::steady_clock::now();
+              if (!wait_for_wire(false)) {
+                break;
+              }
+              frame_wait_us += static_cast<std::uint64_t>(std::max<std::int64_t>(
+                0,
+                std::chrono::duration_cast<std::chrono::microseconds>(
+                  std::chrono::steady_clock::now() - burst_wait_start
+                ).count()
+              ));
+            } else {
+              wire_next_send = {};
+            }
+          }
 
           std::size_t chunk_start = 0;
           while (chunk_start < packets.size() && pacer_running_.load(std::memory_order_acquire)) {
@@ -2027,8 +2042,12 @@ namespace webrtc {
             if (!rtx_.empty() && !(frame.is_idr && chunk_start == 0)) {
               send_rtx_chunk();
             }
-            if (!wait_for_wire()) {
-              break;
+            const auto remaining_before_wait = total_wire_bytes - bytes_sent;
+            if (plan.paced && !next_frame_preempted) {
+              const bool can_preempt_now = remaining_before_wait <= plan.preempt_flush_bytes;
+              if (!wait_for_wire(can_preempt_now)) {
+                break;
+              }
             }
             frame_wait_us += static_cast<std::uint64_t>(std::max<std::int64_t>(
               0,
@@ -2083,8 +2102,22 @@ namespace webrtc {
               0,
               std::chrono::duration_cast<std::chrono::microseconds>(send_chunk_end - send_chunk_start).count()
             ));
-            if (plan.paced && plan.rate_bps > 0) {
-              wire_next_send = std::max(wire_next_send, send_chunk_start) + webrtc_wire_budget_duration(chunk_wire_bytes, plan.rate_bps);
+            if (plan.paced && !next_frame_preempted && plan.rate_bps > 0) {
+              auto next_due = std::max(wire_next_send, send_chunk_start) +
+                              webrtc_wire_budget_duration(chunk_wire_bytes, plan.rate_bps);
+              if (chunk_end >= packets.size() && frame_interval.count() > 0) {
+                // Bound post-frame carryover so a paced frame cannot push the next frame past half an interval.
+                next_due = std::min(next_due, frame_send_start + frame_interval / 2);
+              }
+              wire_next_send = next_due;
+            } else if (chunk_wire_bytes > kBackToBackBurstSpacingThresholdBytes) {
+              // Charge only bounded wire-ceiling spacing after large unpaced/preempted bursts so
+              // back-to-back >64 KB frames cannot collide into a single-ms Wi-Fi/1GbE TX drop.
+              const auto burst_budget = std::min(
+                webrtc_wire_budget_duration(chunk_wire_bytes, burst_wire_ceiling_bps),
+                std::chrono::duration_cast<std::chrono::nanoseconds>(burst_spacing_cap)
+              );
+              wire_next_send = send_chunk_start + burst_budget;
             } else {
               wire_next_send = {};
             }
@@ -2318,7 +2351,7 @@ namespace webrtc {
       std::atomic<std::uint64_t> pacer_session_max_send_us_ {0};
       std::atomic<std::uint64_t> pacer_window_max_pkts_ {0};
       std::atomic<std::uint64_t> pacer_session_max_pkts_ {0};
-      std::atomic<std::int64_t> last_loss_event_ns_ {0};
+      webrtc_loss_state_t loss_state_ {};
       std::atomic<std::uint64_t> startup_reinforce_count_ {0};
 
       std::uint32_t sr_packet_count_ = 0;
