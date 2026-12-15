@@ -319,7 +319,7 @@
 </template>
 
 <script setup>
-import { computed, getCurrentInstance, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
+import { computed, getCurrentInstance, nextTick, onBeforeUnmount, reactive, ref, watch } from 'vue';
 import { Check, ChevronLeft, ChevronRight, EyeOff, Layers, Lock, Move, X } from 'lucide-vue-next';
 import './custom_buttons_ui.css';
 import CustomButtonsToolbar from './CustomButtonsToolbar.vue';
@@ -779,71 +779,45 @@ watch(
   }
 );
 
-watch(
-  () => props.editing,
-  (isEdit) => {
-    if (isEdit) {
-      releaseAllVirtualInputs();
-      props.state.collapsed = false;
-      profileManagerOpen.value = false;
-      paletteOpen.value = false;
-      multiSelectMode.value = false;
-      undoStack.value = [];
-      redoStack.value = [];
-      pendingControlUndoSnapshot = null;
-      editSessionBaseline = snapshotEditState();
-      clearInspectorSession();
-      openedViaQuickRightHold.value = false;
+function initEditModeSession() {
+  releaseAllVirtualInputs();
+  props.state.collapsed = false;
+  profileManagerOpen.value = false;
+  paletteOpen.value = false;
+  multiSelectMode.value = false;
+  undoStack.value = [];
+  redoStack.value = [];
+  pendingControlUndoSnapshot = null;
+  editSessionBaseline = snapshotEditState();
+  clearInspectorSession();
+  openedViaQuickRightHold.value = false;
 
-      if (pendingInspectBtnId) {
-        const targetId = pendingInspectBtnId;
-        pendingInspectBtnId = null;
-        if (activeButtons.value.some((b) => b.id === targetId)) {
-          selectedIds.clear();
-          selectedIds.add(targetId);
-          beginInspectorSession();
-          openedViaQuickRightHold.value = true;
-          inspectorOpen.value = true;
-        } else {
-          inspectorOpen.value = false;
-        }
-      } else {
-        inspectorOpen.value = false;
-      }
-
-      if (pendingOpenAction) {
-        const act = pendingOpenAction;
-        pendingOpenAction = null;
-        if (act.kind === 'profiles') {
-          profileManagerOpen.value = true;
-        } else if (act.kind === 'transfer') {
-          openTransferModal(act.mode || 'export');
-        }
-      }
+  if (pendingInspectBtnId) {
+    const targetId = pendingInspectBtnId;
+    pendingInspectBtnId = null;
+    if (activeButtons.value.some((b) => b.id === targetId)) {
+      selectedIds.clear();
+      selectedIds.add(targetId);
+      beginInspectorSession();
+      openedViaQuickRightHold.value = true;
+      inspectorOpen.value = true;
     } else {
-      editOrientationOverride.value = null;
-      restoreInspectorFallbackIfUnused();
-      pendingInspectBtnId = null;
-      pendingOpenAction = null;
-      editSessionBaseline = null;
-      clearInspectorSession();
-      pendingControlUndoSnapshot = null;
-      openedViaQuickRightHold.value = false;
-      clearRightHold();
-      finishPanelDrag();
-      clearSelection();
-      profileManagerOpen.value = false;
-      paletteOpen.value = false;
       inspectorOpen.value = false;
-      multiSelectMode.value = false;
-      transferModal.open = false;
-      dragState.value = null;
-      resizeState = null;
-      guideX.value = null;
-      guideY.value = null;
+    }
+  } else {
+    inspectorOpen.value = false;
+  }
+
+  if (pendingOpenAction) {
+    const act = pendingOpenAction;
+    pendingOpenAction = null;
+    if (act.kind === 'profiles') {
+      profileManagerOpen.value = true;
+    } else if (act.kind === 'transfer') {
+      openTransferModal(act.mode || 'export');
     }
   }
-);
+}
 
 watch(
   () => props.isStreaming,
@@ -2195,7 +2169,12 @@ function onWindowPointerUp(e) {
   }
 }
 
-onMounted(() => {
+const isOverlayActive = computed(() => Boolean(props.visible || props.editing || activeSwitcher.value));
+let globalListenersAttached = false;
+
+function attachGlobalListeners() {
+  if (globalListenersAttached || typeof window === 'undefined') return;
+  globalListenersAttached = true;
   updateMeasuredViewport();
   window.addEventListener('keydown', onEditKeyDown, { capture: true });
   window.addEventListener('keyup', onEditKeyUp, { capture: true });
@@ -2209,14 +2188,11 @@ onMounted(() => {
   window.visualViewport?.addEventListener('resize', updateMeasuredViewport);
   window.addEventListener('blur', handleWindowBlur);
   document.addEventListener('visibilitychange', handleVisibilityChange);
-});
+}
 
-onBeforeUnmount(() => {
-  clearFabLongPress();
-  clearRightHold();
-  clearSwitcherAutoCommit();
-  finishPanelDrag();
-  clearTimeout(suppressClickTimer);
+function detachGlobalListeners() {
+  if (!globalListenersAttached || typeof window === 'undefined') return;
+  globalListenersAttached = false;
   window.removeEventListener('keydown', onEditKeyDown, { capture: true });
   window.removeEventListener('keyup', onEditKeyUp, { capture: true });
   window.removeEventListener('pointerdown', onWindowPointerDownCapture, { capture: true });
@@ -2229,6 +2205,58 @@ onBeforeUnmount(() => {
   window.visualViewport?.removeEventListener('resize', updateMeasuredViewport);
   window.removeEventListener('blur', handleWindowBlur);
   document.removeEventListener('visibilitychange', handleVisibilityChange);
+}
+
+watch(
+  isOverlayActive,
+  (active) => {
+    if (active) {
+      attachGlobalListeners();
+    } else {
+      detachGlobalListeners();
+    }
+  },
+  { immediate: true }
+);
+
+watch(
+  () => props.editing,
+  (isEdit, wasEdit) => {
+    if (isEdit) {
+      initEditModeSession();
+    } else if (wasEdit) {
+      editOrientationOverride.value = null;
+      restoreInspectorFallbackIfUnused();
+      pendingInspectBtnId = null;
+      pendingOpenAction = null;
+      editSessionBaseline = null;
+      clearInspectorSession();
+      pendingControlUndoSnapshot = null;
+      openedViaQuickRightHold.value = false;
+      clearRightHold();
+      finishPanelDrag();
+      clearSelection();
+      profileManagerOpen.value = false;
+      paletteOpen.value = false;
+      inspectorOpen.value = false;
+      multiSelectMode.value = false;
+      transferModal.open = false;
+      dragState.value = null;
+      resizeState = null;
+      guideX.value = null;
+      guideY.value = null;
+    }
+  },
+  { immediate: true }
+);
+
+onBeforeUnmount(() => {
+  clearFabLongPress();
+  clearRightHold();
+  clearSwitcherAutoCommit();
+  finishPanelDrag();
+  clearTimeout(suppressClickTimer);
+  detachGlobalListeners();
   releaseAllVirtualInputs();
 });
 
