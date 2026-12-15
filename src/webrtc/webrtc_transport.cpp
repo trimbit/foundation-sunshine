@@ -1292,6 +1292,32 @@ namespace webrtc {
               {"type", "abr"},
               {"enabled", enabled},
             });
+          } else if (type == "list_displays") {
+            auto self_weak = weak_from_this();
+            std::thread([self_weak]() {
+              auto self = self_weak.lock();
+              if (!self) {
+                return;
+              }
+              const auto displays_snapshot = ::webrtc::list_host_displays();
+              nlohmann::json displays_json = nlohmann::json::array();
+              for (const auto &d : displays_snapshot.displays) {
+                nlohmann::json item {
+                  { "index", d.index },
+                  { "name", d.name },
+                  { "primary", d.primary },
+                };
+                if (!d.label.empty()) {
+                  item["label"] = d.label;
+                }
+                displays_json.push_back(std::move(item));
+              }
+              self->send_control_json({
+                { "type", "displays" },
+                { "displays", std::move(displays_json) },
+                { "activeIndex", displays_snapshot.active_index },
+              });
+            }).detach();
           } else if (type == "switch_display") {
             const int idx = json_int_or(msg, "index", -1);
             if (idx >= 0) {

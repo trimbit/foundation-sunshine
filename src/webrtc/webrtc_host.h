@@ -19,6 +19,25 @@ namespace webrtc {
     std::string name;
   };
 
+  struct host_display_info_t {
+    int index = 0;
+    std::string name;
+    std::string label;
+    bool primary = false;
+  };
+
+  struct host_displays_snapshot_t {
+    std::vector<host_display_info_t> displays;
+    int active_index = -1;
+  };
+
+  /**
+   * @brief Enumerate live capturable host displays along with friendly names,
+   *        primary status, and the currently captured display index (-1 if idle/unknown).
+   */
+  host_displays_snapshot_t
+  list_host_displays();
+
   /**
    * @brief Return the lightweight list of configured host applications (id + name)
    *        without exposing src/process.h transitively to callers.

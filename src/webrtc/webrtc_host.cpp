@@ -5,9 +5,12 @@
  */
 #include "webrtc_host.h"
 
+#include "src/display_device/display_device.h"
 #include "src/display_device/session.h"
+#include "src/globals.h"
 #include "src/logging.h"
 #include "src/nvhttp_stream_start.h"
+#include "src/platform/common.h"
 #include "src/process.h"
 #include "src/rtsp.h"
 #include "src/stream.h"
@@ -15,7 +18,9 @@
 #include "webrtc_transport.h"
 
 #include <boost/property_tree/ptree.hpp>
+#include <chrono>
 #include <mutex>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace webrtc {
@@ -63,6 +68,78 @@ namespace webrtc {
     }
 
   }  // namespace
+
+  host_displays_snapshot_t
+  list_host_displays() {
+    host_displays_snapshot_t snapshot {};
+
+    std::vector<std::string> display_names;
+#ifdef _WIN32
+    display_names = platf::display_names(platf::mem_type_e::dxgi);
+#elif defined(__linux__)
+    for (auto mem_type : { platf::mem_type_e::vaapi, platf::mem_type_e::cuda, platf::mem_type_e::system }) {
+      display_names = platf::display_names(mem_type);
+      if (!display_names.empty()) {
+        break;
+      }
+    }
+#elif defined(__APPLE__)
+    display_names = platf::display_names(platf::mem_type_e::videotoolbox);
+#else
+    display_names = platf::display_names(platf::mem_type_e::system);
+#endif
+
+    struct display_meta_t {
+      std::string friendly_name;
+      bool primary = false;
+    };
+    std::unordered_map<std::string, display_meta_t> meta_by_display_name;
+    try {
+      const auto devices = display_device::enum_available_devices();
+      for (const auto &[id, dev] : devices) {
+        if (dev.display_name.empty()) {
+          continue;
+        }
+        auto &entry = meta_by_display_name[dev.display_name];
+        if (entry.friendly_name.empty() && !dev.friendly_name.empty()) {
+          entry.friendly_name = dev.friendly_name;
+        }
+        if (dev.device_state == display_device::device_state_e::primary) {
+          entry.primary = true;
+        }
+      }
+    }
+    catch (const std::exception &e) {
+      BOOST_LOG(debug) << "WebRTC display metadata lookup failed: " << e.what();
+    }
+
+    std::string active_display_name;
+    if (mail::man && stream::session::has_active_video_sessions()) {
+      const auto active_event = mail::man->event<std::string>(mail::active_display);
+      if (active_event) {
+        if (const auto active = active_event->view(std::chrono::milliseconds { 0 }); active && !active->empty()) {
+          active_display_name = *active;
+        }
+      }
+    }
+
+    snapshot.displays.reserve(display_names.size());
+    for (std::size_t i = 0; i < display_names.size(); ++i) {
+      host_display_info_t info {};
+      info.index = static_cast<int>(i);
+      info.name = display_names[i];
+      if (const auto it = meta_by_display_name.find(info.name); it != meta_by_display_name.end()) {
+        info.label = it->second.friendly_name;
+        info.primary = it->second.primary;
+      }
+      if (!active_display_name.empty() && info.name == active_display_name) {
+        snapshot.active_index = static_cast<int>(i);
+      }
+      snapshot.displays.push_back(std::move(info));
+    }
+
+    return snapshot;
+  }
 
   std::vector<app_summary_t>
   list_apps() {

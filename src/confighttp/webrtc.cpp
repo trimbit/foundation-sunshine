@@ -31,25 +31,6 @@ using namespace std::literals;
 namespace confighttp::webrtc {
   namespace {
 
-    std::vector<std::string>
-    host_display_names() {
-#ifdef _WIN32
-      return platf::display_names(platf::mem_type_e::dxgi);
-#elif defined(__linux__)
-      for (auto mem_type : { platf::mem_type_e::vaapi, platf::mem_type_e::cuda, platf::mem_type_e::system }) {
-        auto names = platf::display_names(mem_type);
-        if (!names.empty()) {
-          return names;
-        }
-      }
-      return {};
-#elif defined(__APPLE__)
-      return platf::display_names(platf::mem_type_e::videotoolbox);
-#else
-      return platf::display_names(platf::mem_type_e::system);
-#endif
-    }
-
     int
     json_int_or(const nlohmann::json &obj, const char *key, int fallback) {
       const auto it = obj.find(key);
@@ -131,12 +112,17 @@ namespace confighttp::webrtc {
       codecs_json.push_back("h264");
 
       nlohmann::json displays_json = nlohmann::json::array();
-      const auto display_names = host_display_names();
-      for (std::size_t i = 0; i < display_names.size(); ++i) {
-        displays_json.push_back({
-          { "index", static_cast<int>(i) },
-          { "name", display_names[i] },
-        });
+      const auto displays_snapshot = ::webrtc::list_host_displays();
+      for (const auto &d : displays_snapshot.displays) {
+        nlohmann::json item {
+          { "index", d.index },
+          { "name", d.name },
+          { "primary", d.primary },
+        };
+        if (!d.label.empty()) {
+          item["label"] = d.label;
+        }
+        displays_json.push_back(std::move(item));
       }
 
       nlohmann::json ice_servers_json = nlohmann::json::array();
@@ -191,6 +177,7 @@ namespace confighttp::webrtc {
         { "apps", std::move(apps_json) },
         { "codecs", std::move(codecs_json) },
         { "displays", std::move(displays_json) },
+        { "activeDisplayIndex", displays_snapshot.active_index },
         { "hostCursor", std::atomic_ref<bool>(display_cursor).load(std::memory_order_relaxed) },
         { "activeSessions", active_sessions },
         { "micEnabled", mic_enabled },
