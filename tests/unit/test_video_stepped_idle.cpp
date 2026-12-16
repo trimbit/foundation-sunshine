@@ -240,8 +240,9 @@ TEST(DuplicateFramePacerTest, FullSurfaceTinyPframeSpinnerThrottlesAndWakesOnLar
   }
 
   EXPECT_TRUE(pacer.is_bitstream_micro_idle());
-  EXPECT_LE(encoded_stage2, 6);
-  EXPECT_GE(encoded_stage2, 3);
+  // 4.5s at Stage 2 250ms (4 FPS) probe cadence -> ~18 frames (vs ~270 unthrottled at 60Hz).
+  EXPECT_LE(encoded_stage2, 22);
+  EXPECT_GE(encoded_stage2, 14);
 
   const auto t_big = t0 + milliseconds(16000);
   pacer.on_encoded_pframe_size(t_big, 12000, threshold, false, false);
@@ -383,4 +384,40 @@ TEST(DuplicateFramePacerTest, FpsCapBitrateScalingCapsHighBitratesAndRestoresWhe
   EXPECT_EQ(video::compute_fps_cap_bitrate_kbps(60000, 10.0, 60.0), 640);
   EXPECT_EQ(video::compute_fps_cap_bitrate_kbps(5000, 1.0, 144.0), 50);
   EXPECT_EQ(video::compute_fps_cap_bitrate_kbps(2000, 10.0, 60.0), 333);
+}
+
+TEST(DuplicateFramePacerTest, DeepIdleSilenceClearsBitstreamMicroIdleForInstantWakeup) {
+  using namespace std::chrono;
+  const auto pacing = video::compute_min_fps_pacing(0.0, 60);
+  video::duplicate_frame_pacer_t pacer { pacing };
+  const auto threshold = video::compute_micro_pframe_byte_threshold(1920, 1080, 15000, 60.0);
+
+  const auto t0 = steady_clock::time_point {};
+  pacer.on_frame_encoded(t0, true, true);
+
+  // Enter bitstream micro-idle via sustained small P-frames (e.g. uniform pan or spinner).
+  for (int ms = 16; ms <= 600; ms += 16) {
+    const auto now = t0 + milliseconds(ms);
+    if (!pacer.should_throttle_real_frame(now, -1.0f, false)) {
+      pacer.on_frame_encoded(now, true, !pacer.is_micro_update_frame(-1.0f, false));
+      pacer.on_encoded_pframe_size(now, 450, threshold, false, false);
+    }
+  }
+  ASSERT_TRUE(pacer.is_bitstream_micro_idle());
+
+  // Display goes truly silent -> duplicate keepalive fires; bitstream micro-idle must clear
+  // while deep-idle duplicate pacing (0.25 FPS) remains intact.
+  const auto t_dup = t0 + milliseconds(12000);
+  pacer.on_frame_encoded(t_dup, false, false);
+  EXPECT_FALSE(pacer.is_bitstream_micro_idle());
+  EXPECT_NEAR(pacer.next_wait_timeout(t_dup).count(), 4000.0, 0.5);
+
+  // Real motion resumes just 100ms after the last duplicate keepalive: must NOT stall behind
+  // micro_motion_probe_max (1000ms).
+  const auto t_wake = t_dup + milliseconds(100);
+  EXPECT_FALSE(pacer.should_throttle_real_frame(t_wake, -1.0f, false));
+  pacer.on_frame_encoded(t_wake, true, true);
+  pacer.on_frame_encoded(t_wake + milliseconds(17), true, true);
+  pacer.on_frame_encoded(t_wake + milliseconds(34), true, true);
+  EXPECT_NEAR(pacer.next_wait_timeout(t_wake + milliseconds(34)).count(), 25.0, 0.2);
 }

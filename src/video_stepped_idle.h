@@ -34,7 +34,10 @@ namespace video {
     std::size_t active_burst_frames { 3 };
     std::chrono::milliseconds input_active_hold { 2000 };
     float micro_dirty_area_threshold { 0.02f };
-    std::chrono::milliseconds micro_motion_probe_max { 1000 };
+    // Keep Stage 2 bitstream micro-idle probes at 4 FPS (250ms) instead of 1 FPS (1000ms):
+    // still cuts 60-120Hz spinner/DWM-republish traffic by >93% (~16 kbps at 500B/frame) while
+    // capping non-input wakeup latency at <=250ms (vs 700-1000ms freeze on display resume).
+    std::chrono::milliseconds micro_motion_probe_max { 250 };
     std::chrono::milliseconds micro_pframe_confirm_hold { 500 };
   };
 
@@ -214,6 +217,15 @@ namespace video {
       bool counts_as_active_motion = true
     ) {
       _last_frame_time = now;
+      if (!is_real_frame) {
+        // A duplicate keepalive frame only fires when no real display updates arrived
+        // during the entire wait window (so no continuous micro-spinner is running).
+        // Clear bitstream micro-idle so the first genuine frame after true silence wakes
+        // immediately instead of stalling behind micro_motion_probe_max (1000ms).
+        _consecutive_small_pframes = 0;
+        _small_pframe_streak_start.reset();
+        _bitstream_micro_idle = false;
+      }
       if (is_real_frame && counts_as_active_motion) {
         if (!_last_active_time) {
           _last_active_time = now;
