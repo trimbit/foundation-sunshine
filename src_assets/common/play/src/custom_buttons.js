@@ -10,7 +10,7 @@
 import { MODIFIER, MOUSE_BUTTON } from './moonlight_input.js';
 
 export const CUSTOM_BUTTONS_STORAGE_KEY = 'lumen.play.customButtons.v1';
-export const BUILTIN_PRESETS_VERSION = 5;
+export const BUILTIN_PRESETS_VERSION = 6;
 export const MAX_IMPORT_JSON_BYTES = 512 * 1024;
 export const MAX_PROFILES_COUNT = 30;
 export const MAX_BUTTONS_PER_PROFILE = 80;
@@ -37,6 +37,13 @@ export const MODIFIER_OPTIONS = Object.freeze([
   { vk: 0xa2, mask: MODIFIER.CTRL, symbol: '⌃', name: 'Ctrl' },
   { vk: 0xa4, mask: MODIFIER.ALT, symbol: '⌥', name: 'Option / Alt' },
   { vk: 0xa0, mask: MODIFIER.SHIFT, symbol: '⇧', name: 'Shift' },
+]);
+
+export const WINDOWS_MODIFIER_OPTIONS = Object.freeze([
+  { vk: 0xa2, mask: MODIFIER.CTRL, symbol: 'Ctrl', name: 'Ctrl' },
+  { vk: 0x5b, mask: MODIFIER.META, symbol: 'Win', name: 'Win' },
+  { vk: 0xa4, mask: MODIFIER.ALT, symbol: 'Alt', name: 'Alt' },
+  { vk: 0xa0, mask: MODIFIER.SHIFT, symbol: 'Shift', name: 'Shift' },
 ]);
 
 export const MOUSE_BUTTON_OPTIONS = Object.freeze([
@@ -71,6 +78,11 @@ export const TRIGGER_OPTIONS = Object.freeze(['tap', 'hold', 'toggle', 'autotap'
 
 export const SYMBOL_QUICK_PICKS = Object.freeze([
   '⌘', '⌃', '⌥', '⇧', '⌫', '↵', '⇥', '⎋', '␣',
+  '+', '-', '↑', '↓', '←', '→', '⌨', '🖱', '📋', '✂', '🔍', '⛶', '⚙',
+]);
+
+export const WINDOWS_SYMBOL_QUICK_PICKS = Object.freeze([
+  'Ctrl', 'Win', 'Alt', 'Shift', '⌫', '↵', '⇥', '⎋', '␣',
   '+', '-', '↑', '↓', '←', '→', '⌨', '🖱', '📋', '✂', '🔍', '⛶', '⚙',
 ]);
 
@@ -355,8 +367,93 @@ const VK_SHORT_MAP = (() => {
   return m;
 })();
 
-export function vkToShortLabel(vk) {
-  return VK_SHORT_MAP.get(Number(vk)) || (vk ? `0x${Number(vk).toString(16).toUpperCase()}` : '?');
+const WINDOWS_VK_SHORT_OVERRIDES = Object.freeze({
+  0x5b: 'Win',
+  0x5c: 'WinR',
+  0xa2: 'Ctrl',
+  0xa3: 'CtrlR',
+  0xa4: 'Alt',
+  0xa5: 'AltR',
+  0xa0: 'Shift',
+  0xa1: 'ShiftR',
+});
+
+const WINDOWS_KEY_GROUPS = Object.freeze(
+  KEY_GROUPS.map((group) => {
+    if (group.group === 'Modifiers') {
+      return Object.freeze({
+        group: group.group,
+        keys: Object.freeze([
+          { vk: 0xa2, label: 'Ctrl (Left)', short: 'Ctrl' },
+          { vk: 0xa3, label: 'Ctrl (Right)', short: 'CtrlR' },
+          { vk: 0x5b, label: 'Win (Left)', short: 'Win' },
+          { vk: 0x5c, label: 'Win (Right)', short: 'WinR' },
+          { vk: 0xa4, label: 'Alt (Left)', short: 'Alt' },
+          { vk: 0xa5, label: 'Alt (Right)', short: 'AltR' },
+          { vk: 0xa0, label: 'Shift (Left)', short: 'Shift' },
+          { vk: 0xa1, label: 'Shift (Right)', short: 'ShiftR' },
+        ]),
+      });
+    }
+    return group;
+  })
+);
+
+const WINDOWS_PALETTE_MODIFIER_ITEMS = Object.freeze([
+  { label: 'Ctrl', type: 'key', vk: 0xa2, trigger: 'toggle', tone: 'blue', width: 54, height: 42, fontSize: 13 },
+  { label: 'Win', type: 'key', vk: 0x5b, trigger: 'toggle', width: 54, height: 40, fontSize: 13 },
+  { label: 'Alt', type: 'key', vk: 0xa4, trigger: 'toggle', width: 54, height: 40, fontSize: 13 },
+  { label: 'Shift', type: 'key', vk: 0xa0, trigger: 'toggle', width: 56, height: 40, fontSize: 13 },
+]);
+
+export function getModifierOptionsForPlatform(hostPlatform = '') {
+  return isWindowsHostPlatform(hostPlatform) ? WINDOWS_MODIFIER_OPTIONS : MODIFIER_OPTIONS;
+}
+
+export function getSymbolQuickPicksForPlatform(hostPlatform = '') {
+  return isWindowsHostPlatform(hostPlatform) ? WINDOWS_SYMBOL_QUICK_PICKS : SYMBOL_QUICK_PICKS;
+}
+
+export function getKeyGroupsForPlatform(hostPlatform = '') {
+  return isWindowsHostPlatform(hostPlatform) ? WINDOWS_KEY_GROUPS : KEY_GROUPS;
+}
+
+export function getWidgetPaletteGroupsForPlatform(hostPlatform = '') {
+  if (isWindowsHostPlatform(hostPlatform)) {
+    return WIDGET_PALETTE_GROUPS.filter((g) => g.id !== 'macos').map((g) => {
+      if (g.id === 'modifiers') {
+        return { ...g, items: WINDOWS_PALETTE_MODIFIER_ITEMS };
+      }
+      if (g.id === 'advanced') {
+        return {
+          ...g,
+          items: g.items.map((item) =>
+            item.type === 'macro' && item.label === '全选复制' && Array.isArray(item.macroSteps)
+              ? {
+                  ...item,
+                  macroSteps: item.macroSteps.map((step) =>
+                    step?.kind === 'combo' ? { ...step, modifiers: [0xa2] } : step
+                  ),
+                }
+              : item
+          ),
+        };
+      }
+      return g;
+    });
+  }
+  if (isMacHostPlatform(hostPlatform)) {
+    return WIDGET_PALETTE_GROUPS.filter((g) => g.id !== 'windows');
+  }
+  return WIDGET_PALETTE_GROUPS;
+}
+
+export function vkToShortLabel(vk, hostPlatform = '') {
+  const numVk = Number(vk);
+  if (isWindowsHostPlatform(hostPlatform) && Object.prototype.hasOwnProperty.call(WINDOWS_VK_SHORT_OVERRIDES, numVk)) {
+    return WINDOWS_VK_SHORT_OVERRIDES[numVk];
+  }
+  return VK_SHORT_MAP.get(numVk) || (numVk ? `0x${numVk.toString(16).toUpperCase()}` : '?');
 }
 
 export function modifiersToMask(modVks = []) {
@@ -370,11 +467,16 @@ export function modifiersToMask(modVks = []) {
   return mask;
 }
 
-export function formatComboLabel(modVks = [], vk = 0) {
+export function formatComboLabel(modVks = [], vk = 0, hostPlatform = '') {
+  if (isWindowsHostPlatform(hostPlatform)) {
+    const parts = WINDOWS_MODIFIER_OPTIONS.filter((m) => modVks.includes(m.vk)).map((m) => m.symbol);
+    if (vk) parts.push(vkToShortLabel(vk, hostPlatform));
+    return parts.join('+') || 'Key';
+  }
   const modPart = MODIFIER_OPTIONS.filter((m) => modVks.includes(m.vk))
     .map((m) => m.symbol)
     .join('');
-  const keyPart = vk ? vkToShortLabel(vk) : '';
+  const keyPart = vk ? vkToShortLabel(vk, hostPlatform) : '';
   return `${modPart}${keyPart}` || 'Key';
 }
 
@@ -582,12 +684,26 @@ export function sanitizeButton(raw = {}) {
   return sanitized;
 }
 
+const BUILTIN_PROFILE_PLATFORM_MAP = Object.freeze({
+  'desktop-shortcuts': 'macos',
+  'desktop-minimal': 'macos',
+  'mobile-onehand': 'macos',
+  'mobile-office': 'macos',
+  'mobile-terminal': 'macos',
+  'desktop-windows-shortcuts': 'windows',
+  'desktop-windows-minimal': 'windows',
+  'mobile-windows-onehand': 'windows',
+  'mobile-windows-office': 'windows',
+  'mobile-windows-terminal': 'windows',
+});
+
 export function createBuiltinProfiles() {
   return [
     {
       id: 'desktop-shortcuts',
       name: '桌面 · 防拦截快捷键',
       device: 'desktop',
+      platform: 'macos',
       builtin: true,
       buttons: [
         // Right-edge compact rail (below default FAB at yPct=32, clear of top HUD & bottom Dock):
@@ -606,6 +722,7 @@ export function createBuiltinProfiles() {
       id: 'desktop-minimal',
       name: '桌面 · 极简角标',
       device: 'desktop',
+      platform: 'macos',
       builtin: true,
       buttons: [
         // Ultra-low-profile ghost corner badges for desktop users who mostly rely on physical keyboard pass-through.
@@ -620,6 +737,7 @@ export function createBuiltinProfiles() {
       id: 'mobile-onehand',
       name: '移动 · 极简单手',
       device: 'mobile',
+      platform: 'macos',
       builtin: true,
       buttons: [
         // Explicit dual-orientation phone-safe layout: ergonomic one-hand thumb deck in portrait & wide reach in landscape.
@@ -693,6 +811,7 @@ export function createBuiltinProfiles() {
       id: 'mobile-office',
       name: '移动 · 办公全键',
       device: 'mobile',
+      platform: 'macos',
       builtin: true,
       buttons: [
         // Two-thumb landscape phone / tablet layout + 4x4 bottom deck portrait layout (zero overlap on 360x640..1024x768).
@@ -830,6 +949,7 @@ export function createBuiltinProfiles() {
       id: 'mobile-terminal',
       name: '移动 · 终端与代码',
       device: 'mobile',
+      platform: 'macos',
       builtin: true,
       buttons: [
         // Landscape phone / tablet CLI, Vim, TUI + Portrait ergonomic terminal D-pad & quick commands.
@@ -951,6 +1071,7 @@ export function createBuiltinProfiles() {
       id: 'desktop-windows-shortcuts',
       name: '桌面 · Windows 快捷键',
       device: 'desktop',
+      platform: 'windows',
       builtin: true,
       buttons: [
         { id: 'win-tab', label: 'WinTab', type: 'combo', modifiers: [0x5b], vk: 0x09, trigger: 'tap', xPct: 95.5, yPct: 43, width: 58, height: 34, shape: 'rounded', tone: 'blue', fontSize: 11, locked: true },
@@ -964,9 +1085,97 @@ export function createBuiltinProfiles() {
       ].map(sanitizeButton),
     },
     {
+      id: 'desktop-windows-minimal',
+      name: '桌面 · Windows 极简角标',
+      device: 'desktop',
+      platform: 'windows',
+      builtin: true,
+      buttons: [
+        { id: 'dwm-alttab', label: 'AltTab', type: 'combo', modifiers: [0xa4], vk: 0x09, trigger: 'switcher', xPct: 95.5, yPct: 62, width: 58, height: 34, shape: 'pill', tone: 'blue', fontSize: 11, locked: true },
+        { id: 'dwm-d', label: 'Win+D', type: 'combo', modifiers: [0x5b], vk: 0x44, trigger: 'tap', xPct: 95.5, yPct: 69, width: 58, height: 34, shape: 'pill', tone: 'green', fontSize: 11, locked: true },
+        { id: 'dwm-e', label: 'Win+E', type: 'combo', modifiers: [0x5b], vk: 0x45, trigger: 'tap', xPct: 95.5, yPct: 76, width: 58, height: 34, shape: 'pill', tone: 'ghost', fontSize: 11, locked: true },
+        { id: 'dwm-close', label: 'Ctrl+W', type: 'combo', modifiers: [0xa2], vk: 0x57, trigger: 'tap', xPct: 95.5, yPct: 83, width: 58, height: 34, shape: 'pill', tone: 'ghost', fontSize: 11, locked: true },
+        { id: 'dwm-clip', label: '📋', type: 'action', action: 'clipboard_sync', trigger: 'tap', xPct: 95.5, yPct: 90, width: 58, height: 34, shape: 'pill', tone: 'ghost', fontSize: 14, locked: true },
+      ].map(sanitizeButton),
+    },
+    {
+      id: 'mobile-windows-onehand',
+      name: '移动 · Windows 极简单手',
+      device: 'mobile',
+      platform: 'windows',
+      builtin: true,
+      buttons: [
+        {
+          id: 'mwin1-ctrl', label: 'Ctrl', type: 'key', vk: 0xa2, trigger: 'toggle',
+          xPct: 9, yPct: 76, width: 50, height: 42, shape: 'circle', tone: 'blue', fontSize: 13, locked: true,
+          layouts: {
+            landscape: { xPct: 9, yPct: 76, width: 50, height: 42 },
+            portrait: { xPct: 12, yPct: 79, width: 52, height: 44 },
+          },
+        },
+        {
+          id: 'mwin1-esc', label: 'Esc', type: 'key', vk: 0x1b, trigger: 'tap',
+          xPct: 9, yPct: 89, width: 50, height: 38, shape: 'pill', tone: 'default', fontSize: 12, locked: true,
+          layouts: {
+            landscape: { xPct: 9, yPct: 89, width: 50, height: 38 },
+            portrait: { xPct: 12, yPct: 90, width: 52, height: 40 },
+          },
+        },
+        {
+          id: 'mwin1-kb', label: '⌨', type: 'action', action: 'soft_keyboard', trigger: 'tap',
+          xPct: 91, yPct: 50, width: 48, height: 38, shape: 'pill', tone: 'green', fontSize: 15, locked: false,
+          layouts: {
+            landscape: { xPct: 91, yPct: 50, width: 48, height: 38 },
+            portrait: { xPct: 88, yPct: 68, width: 50, height: 40 },
+          },
+        },
+        {
+          id: 'mwin1-touch', label: '🖱/👆', type: 'action', action: 'touch_mode', trigger: 'tap',
+          xPct: 91, yPct: 63, width: 54, height: 36, shape: 'pill', tone: 'default', fontSize: 12, locked: true,
+          layouts: {
+            landscape: { xPct: 91, yPct: 63, width: 54, height: 36 },
+            portrait: { xPct: 68, yPct: 68, width: 56, height: 38 },
+          },
+        },
+        {
+          id: 'mwin1-lmb', label: 'L', type: 'mouse', mouseButton: MOUSE_BUTTON.LEFT, trigger: 'hold',
+          xPct: 75, yPct: 76, width: 50, height: 42, shape: 'circle', tone: 'blue', fontSize: 14, locked: true,
+          layouts: {
+            landscape: { xPct: 75, yPct: 76, width: 50, height: 42 },
+            portrait: { xPct: 68, yPct: 79, width: 52, height: 44 },
+          },
+        },
+        {
+          id: 'mwin1-rmb', label: 'R', type: 'mouse', mouseButton: MOUSE_BUTTON.RIGHT, trigger: 'tap',
+          xPct: 91, yPct: 76, width: 50, height: 42, shape: 'circle', tone: 'default', fontSize: 14, locked: true,
+          layouts: {
+            landscape: { xPct: 91, yPct: 76, width: 50, height: 42 },
+            portrait: { xPct: 88, yPct: 79, width: 52, height: 44 },
+          },
+        },
+        {
+          id: 'mwin1-bs', label: '⌫', type: 'key', vk: 0x08, trigger: 'hold',
+          xPct: 75, yPct: 89, width: 50, height: 38, shape: 'rounded', tone: 'default', fontSize: 14, locked: true,
+          layouts: {
+            landscape: { xPct: 75, yPct: 89, width: 50, height: 38 },
+            portrait: { xPct: 68, yPct: 90, width: 52, height: 40 },
+          },
+        },
+        {
+          id: 'mwin1-ret', label: '↵', type: 'key', vk: 0x0d, trigger: 'tap',
+          xPct: 91, yPct: 89, width: 50, height: 38, shape: 'rounded', tone: 'amber', fontSize: 14, locked: true,
+          layouts: {
+            landscape: { xPct: 91, yPct: 89, width: 50, height: 38 },
+            portrait: { xPct: 88, yPct: 90, width: 52, height: 40 },
+          },
+        },
+      ].map(sanitizeButton),
+    },
+    {
       id: 'mobile-windows-office',
       name: '移动 · Windows 办公全键',
       device: 'mobile',
+      platform: 'windows',
       builtin: true,
       buttons: [
         {
@@ -994,8 +1203,8 @@ export function createBuiltinProfiles() {
           },
         },
         {
-          id: 'mwin-shift', label: '⇧', type: 'key', vk: 0xa0, trigger: 'toggle',
-          xPct: 7.5, yPct: 88, width: 50, height: 36, shape: 'rounded', tone: 'default', fontSize: 14, locked: true,
+          id: 'mwin-shift', label: 'Shift', type: 'key', vk: 0xa0, trigger: 'toggle',
+          xPct: 7.5, yPct: 88, width: 50, height: 36, shape: 'rounded', tone: 'default', fontSize: 12, locked: true,
           layouts: {
             landscape: { xPct: 7.5, yPct: 88, width: 50, height: 36 },
             portrait: { xPct: 87, yPct: 72, width: 54, height: 38 },
@@ -1099,6 +1308,127 @@ export function createBuiltinProfiles() {
         },
       ].map(sanitizeButton),
     },
+    {
+      id: 'mobile-windows-terminal',
+      name: '移动 · Windows 终端与代码',
+      device: 'mobile',
+      platform: 'windows',
+      builtin: true,
+      buttons: [
+        {
+          id: 'mwint-ctrlc', label: 'Ctrl+C', type: 'combo', modifiers: [0xa2], vk: 0x43, trigger: 'tap',
+          xPct: 7.5, yPct: 54, width: 48, height: 36, shape: 'rounded', tone: 'red', fontSize: 11, locked: true,
+          layouts: {
+            landscape: { xPct: 7.5, yPct: 54, width: 48, height: 36 },
+            portrait: { xPct: 13, yPct: 63, width: 52, height: 38 },
+          },
+        },
+        {
+          id: 'mwint-esc', label: 'Esc', type: 'key', vk: 0x1b, trigger: 'tap',
+          xPct: 16.5, yPct: 54, width: 48, height: 36, shape: 'rounded', tone: 'default', fontSize: 12, locked: true,
+          layouts: {
+            landscape: { xPct: 16.5, yPct: 54, width: 48, height: 36 },
+            portrait: { xPct: 37.5, yPct: 63, width: 52, height: 38 },
+          },
+        },
+        {
+          id: 'mwint-tab', label: 'Tab', type: 'key', vk: 0x09, trigger: 'tap',
+          xPct: 25.5, yPct: 54, width: 48, height: 36, shape: 'rounded', tone: 'default', fontSize: 12, locked: true,
+          layouts: {
+            landscape: { xPct: 25.5, yPct: 54, width: 48, height: 36 },
+            portrait: { xPct: 62.5, yPct: 63, width: 52, height: 38 },
+          },
+        },
+        {
+          id: 'mwint-up', label: '↑', type: 'key', vk: 0x26, trigger: 'hold',
+          xPct: 16.5, yPct: 73, width: 46, height: 40, shape: 'rounded', tone: 'default', fontSize: 15, locked: true,
+          layouts: {
+            landscape: { xPct: 16.5, yPct: 73, width: 46, height: 40 },
+            portrait: { xPct: 27, yPct: 81, width: 48, height: 40 },
+          },
+        },
+        {
+          id: 'mwint-left', label: '←', type: 'key', vk: 0x25, trigger: 'hold',
+          xPct: 7.5, yPct: 87, width: 46, height: 40, shape: 'rounded', tone: 'default', fontSize: 15, locked: true,
+          layouts: {
+            landscape: { xPct: 7.5, yPct: 87, width: 46, height: 40 },
+            portrait: { xPct: 11, yPct: 90, width: 48, height: 40 },
+          },
+        },
+        {
+          id: 'mwint-down', label: '↓', type: 'key', vk: 0x28, trigger: 'hold',
+          xPct: 16.5, yPct: 87, width: 46, height: 40, shape: 'rounded', tone: 'default', fontSize: 15, locked: true,
+          layouts: {
+            landscape: { xPct: 16.5, yPct: 87, width: 46, height: 40 },
+            portrait: { xPct: 27, yPct: 90, width: 48, height: 40 },
+          },
+        },
+        {
+          id: 'mwint-right', label: '→', type: 'key', vk: 0x27, trigger: 'hold',
+          xPct: 25.5, yPct: 87, width: 46, height: 40, shape: 'rounded', tone: 'default', fontSize: 15, locked: true,
+          layouts: {
+            landscape: { xPct: 25.5, yPct: 87, width: 46, height: 40 },
+            portrait: { xPct: 43, yPct: 90, width: 48, height: 40 },
+          },
+        },
+        {
+          id: 'mwint-scrup', label: '↑滚轮', type: 'scroll', scrollDir: 'up', scrollStep: 4, trigger: 'hold',
+          xPct: 92.5, yPct: 48, width: 54, height: 36, shape: 'rounded', tone: 'default', fontSize: 11, locked: true,
+          layouts: {
+            landscape: { xPct: 92.5, yPct: 48, width: 54, height: 36 },
+            portrait: { xPct: 87, yPct: 63, width: 58, height: 38 },
+          },
+        },
+        {
+          id: 'mwint-scrdn', label: '↓滚轮', type: 'scroll', scrollDir: 'down', scrollStep: 4, trigger: 'hold',
+          xPct: 92.5, yPct: 61, width: 54, height: 36, shape: 'rounded', tone: 'default', fontSize: 11, locked: true,
+          layouts: {
+            landscape: { xPct: 92.5, yPct: 61, width: 54, height: 36 },
+            portrait: { xPct: 87, yPct: 72, width: 58, height: 38 },
+          },
+        },
+        {
+          id: 'mwint-save', label: 'Ctrl+S', type: 'combo', modifiers: [0xa2], vk: 0x53, trigger: 'tap',
+          xPct: 83.5, yPct: 74, width: 50, height: 36, shape: 'rounded', tone: 'green', fontSize: 11, locked: true,
+          layouts: {
+            landscape: { xPct: 83.5, yPct: 74, width: 50, height: 36 },
+            portrait: { xPct: 13, yPct: 72, width: 52, height: 38 },
+          },
+        },
+        {
+          id: 'mwint-find', label: 'Ctrl+F', type: 'combo', modifiers: [0xa2], vk: 0x46, trigger: 'tap',
+          xPct: 92.5, yPct: 74, width: 50, height: 36, shape: 'rounded', tone: 'blue', fontSize: 11, locked: true,
+          layouts: {
+            landscape: { xPct: 92.5, yPct: 74, width: 50, height: 36 },
+            portrait: { xPct: 37.5, yPct: 72, width: 52, height: 38 },
+          },
+        },
+        {
+          id: 'mwint-kb', label: '⌨', type: 'action', action: 'soft_keyboard', trigger: 'tap',
+          xPct: 74.5, yPct: 88, width: 48, height: 38, shape: 'pill', tone: 'default', fontSize: 15, locked: false,
+          layouts: {
+            landscape: { xPct: 74.5, yPct: 88, width: 48, height: 38 },
+            portrait: { xPct: 62.5, yPct: 72, width: 52, height: 38 },
+          },
+        },
+        {
+          id: 'mwint-bs', label: '⌫', type: 'key', vk: 0x08, trigger: 'hold',
+          xPct: 83.5, yPct: 88, width: 50, height: 38, shape: 'rounded', tone: 'default', fontSize: 14, locked: true,
+          layouts: {
+            landscape: { xPct: 83.5, yPct: 88, width: 50, height: 38 },
+            portrait: { xPct: 70, yPct: 81, width: 54, height: 38 },
+          },
+        },
+        {
+          id: 'mwint-ret', label: '↵', type: 'key', vk: 0x0d, trigger: 'tap',
+          xPct: 92.5, yPct: 88, width: 50, height: 38, shape: 'rounded', tone: 'amber', fontSize: 14, locked: true,
+          layouts: {
+            landscape: { xPct: 92.5, yPct: 88, width: 50, height: 38 },
+            portrait: { xPct: 88, yPct: 81, width: 54, height: 38 },
+          },
+        },
+      ].map(sanitizeButton),
+    },
   ];
 }
 
@@ -1125,14 +1455,33 @@ export function getHostClipboardCombo(action, hostPlatform = '') {
   return { modifierVks: [0xa2], keyVk, modifiersMask: MODIFIER.CTRL };
 }
 
+export function isBuiltinProfileMismatchedForHost(profile, hostPlatform = '') {
+  if (!profile?.builtin) return false;
+  const profPlatform = profile.platform || BUILTIN_PROFILE_PLATFORM_MAP[profile.id] || null;
+  if (!profPlatform) return false;
+  if (isWindowsHostPlatform(hostPlatform)) return profPlatform === 'macos';
+  if (isMacHostPlatform(hostPlatform)) return profPlatform === 'windows';
+  return false;
+}
+
+export function getVisibleProfilesForPlatform(profiles = [], hostPlatform = '') {
+  if (!Array.isArray(profiles) || profiles.length === 0) return [];
+  if (!isWindowsHostPlatform(hostPlatform) && !isMacHostPlatform(hostPlatform)) {
+    return profiles;
+  }
+  const filtered = profiles.filter((p) => !isBuiltinProfileMismatchedForHost(p, hostPlatform));
+  return filtered.length > 0 ? filtered : profiles;
+}
+
 export function getRecommendedProfileId(profiles = [], { isTouch = false, hostPlatform = '' } = {}) {
+  const candidates = getVisibleProfilesForPlatform(profiles, hostPlatform);
   const preferredId = isWindowsHostPlatform(hostPlatform)
     ? (isTouch ? 'mobile-windows-office' : 'desktop-windows-shortcuts')
     : (isTouch ? 'mobile-onehand' : 'desktop-shortcuts');
-  if (profiles.some((p) => p.id === preferredId)) return preferredId;
+  if (candidates.some((p) => p.id === preferredId)) return preferredId;
   const preferredDevice = isTouch ? 'mobile' : 'desktop';
-  const deviceMatch = profiles.find((p) => p.device === preferredDevice);
-  return deviceMatch?.id || profiles[0]?.id || '';
+  const deviceMatch = candidates.find((p) => p.device === preferredDevice);
+  return deviceMatch?.id || candidates[0]?.id || profiles[0]?.id || '';
 }
 
 function isUnmodifiedLegacyBuiltin(profile) {
@@ -1199,11 +1548,21 @@ export function sanitizeProfile(raw = {}) {
         })
     : [];
   const device = PROFILE_DEVICE_OPTIONS.includes(src.device) ? src.device : null;
+  const id = typeof src.id === 'string' && src.id.trim() ? src.id.trim() : createProfileId();
+  const builtin = Boolean(src.builtin);
+  const rawPlatform = typeof src.platform === 'string' ? src.platform.trim().toLowerCase() : '';
+  const platform =
+    rawPlatform === 'macos' || rawPlatform === 'windows'
+      ? rawPlatform
+      : builtin && Object.prototype.hasOwnProperty.call(BUILTIN_PROFILE_PLATFORM_MAP, id)
+        ? BUILTIN_PROFILE_PLATFORM_MAP[id]
+        : null;
   return {
-    id: typeof src.id === 'string' && src.id.trim() ? src.id.trim() : createProfileId(),
+    id,
     name: typeof src.name === 'string' && src.name.trim() ? src.name.trim().slice(0, 40) : 'Custom Layout',
     device,
-    builtin: Boolean(src.builtin),
+    platform,
+    builtin,
     buttons,
   };
 }
@@ -1304,9 +1663,26 @@ export function loadCustomButtonsState({ isTouch = false, hostPlatform = '' } = 
           return changed ? { ...p, buttons: nextButtons } : p;
         });
       }
+      if (storedPresetVer < 6) {
+        // v5 -> v6 upgrade: update mobile-windows-office Shift label from Mac glyph '⇧' to 'Shift'
+        // while preserving any user layout customizations.
+        profiles = profiles.map((p) => {
+          if (!p.builtin || p.id !== 'mobile-windows-office' || !Array.isArray(p.buttons)) return p;
+          let changed = false;
+          const nextButtons = p.buttons.map((b) => {
+            if (b.id === 'mwin-shift' && b.vk === 0xa0 && b.label === '⇧') {
+              changed = true;
+              return { ...b, label: 'Shift', fontSize: 12 };
+            }
+            return b;
+          });
+          return changed ? { ...p, buttons: nextButtons } : p;
+        });
+      }
     }
 
-    if (!profiles.some((p) => p.id === activeProfileId)) {
+    const activeProfile = profiles.find((p) => p.id === activeProfileId);
+    if (!activeProfile || isBuiltinProfileMismatchedForHost(activeProfile, hostPlatform)) {
       activeProfileId = getRecommendedProfileId(profiles, { isTouch, hostPlatform });
     }
 

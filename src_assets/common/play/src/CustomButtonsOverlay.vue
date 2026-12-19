@@ -113,7 +113,7 @@
     <!-- Edit Mode Toolbars: Top Bar, Empty Hint, Single-Button Quick Bar, Multi-Select Batch Bar -->
     <CustomButtonsToolbar
       v-if="editing"
-      :profiles="state.profiles"
+      :profiles="visibleProfiles"
       :active-profile-id="state.activeProfileId"
       :profile-manager-open="profileManagerOpen"
       :palette-open="paletteOpen"
@@ -170,7 +170,7 @@
     <!-- Movable & Translucent Profile Manager Panel -->
     <CustomButtonsProfilePanel
       :open="editing && profileManagerOpen"
-      :profiles="state.profiles"
+      :profiles="visibleProfiles"
       :active-profile-id="state.activeProfileId"
       :show-floating-ball="state.showFloatingBall"
       :dragging="draggingPanelKey === 'profileManager'"
@@ -195,6 +195,7 @@
     <!-- Quick Widget Palette Drawer -->
     <CustomButtonsPaletteDrawer
       :open="editing && paletteOpen"
+      :host-platform="hostPlatform"
       :dragging="draggingPanelKey === 'palette'"
       :panel-style="panelStyle('palette')"
       :on-panel-el="registerPanelEl"
@@ -209,6 +210,7 @@
     <CustomButtonsInspector
       :open="editing && Boolean(singleSelectedButton) && inspectorOpen"
       :button="singleSelectedButton"
+      :host-platform="hostPlatform"
       v-model:tab="inspectorTab"
       :global-opacity="state.globalOpacity"
       :can-undo="undoStack.length > 0"
@@ -334,6 +336,8 @@ import {
   createNewButton,
   createProfileId,
   getRecommendedProfileId,
+  getVisibleProfilesForPlatform,
+  isBuiltinProfileMismatchedForHost,
   sanitizeButton,
   sanitizeProfile,
 } from './custom_buttons.js';
@@ -518,6 +522,10 @@ let resizeState = null;
 // Floating ball drag / long-press state
 let fabDrag = null;
 let fabLongPressTimer = null;
+
+const visibleProfiles = computed(() =>
+  getVisibleProfilesForPlatform(props.state?.profiles || [], props.hostPlatform)
+);
 
 const activeProfile = computed(() => {
   return (
@@ -1937,7 +1945,8 @@ function resetPresets() {
   const customOnly = props.state.profiles.filter((p) => !p.builtin);
   props.state.profiles.splice(0, props.state.profiles.length, ...builtins, ...customOnly);
   props.state.builtinPresetsVersion = BUILTIN_PRESETS_VERSION;
-  if (!props.state.profiles.some((p) => p.id === props.state.activeProfileId)) {
+  const curProfile = props.state.profiles.find((p) => p.id === props.state.activeProfileId);
+  if (!curProfile || isBuiltinProfileMismatchedForHost(curProfile, props.hostPlatform)) {
     const isTouch =
       typeof window !== 'undefined' && Boolean(window.matchMedia?.('(pointer: coarse)').matches);
     props.state.activeProfileId = getRecommendedProfileId(props.state.profiles, {

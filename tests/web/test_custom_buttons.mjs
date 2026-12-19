@@ -13,8 +13,15 @@ import {
   createNewButton,
   exportAllProfilesJson,
   exportProfileJson,
+  formatComboLabel,
   getHostClipboardCombo,
+  getKeyGroupsForPlatform,
+  getModifierOptionsForPlatform,
   getRecommendedProfileId,
+  getSymbolQuickPicksForPlatform,
+  getVisibleProfilesForPlatform,
+  getWidgetPaletteGroupsForPlatform,
+  isBuiltinProfileMismatchedForHost,
   isMacHostPlatform,
   isWindowsHostPlatform,
   loadCustomButtonsState,
@@ -289,9 +296,9 @@ test('loadCustomButtonsState smoothly upgrades legacy v1 built-ins while preserv
     const upgradedDesktop = loadCustomButtonsState({ isTouch: false });
     assert.equal(upgradedDesktop.builtinPresetsVersion, BUILTIN_PRESETS_VERSION);
     assert.equal(upgradedDesktop.activeProfileId, 'desktop-shortcuts');
-    // 7 fresh built-ins (5 base + 2 Windows) + 1 modified legacy built-in preserved as custom + 1 user custom profile
-    assert.equal(upgradedDesktop.profiles.length, 9);
-    assert.equal(upgradedDesktop.profiles.filter((p) => p.builtin).length, 7);
+    // 10 fresh built-ins (5 macOS + 5 Windows) + 1 modified legacy built-in preserved as custom + 1 user custom profile
+    assert.equal(upgradedDesktop.profiles.length, 12);
+    assert.equal(upgradedDesktop.profiles.filter((p) => p.builtin).length, 10);
     assert.ok(upgradedDesktop.profiles.some((p) => p.id === 'my-custom' && !p.builtin));
     assert.ok(upgradedDesktop.profiles.some((p) => p.name.includes('极简高频键') && !p.builtin));
 
@@ -394,10 +401,17 @@ test('sanitizeButton and JSON export/import preserve optional dual-orientation l
   assert.equal(badLayoutsBtn.layouts, undefined);
 });
 
-test('all 4 built-in mobile presets define zero-overlap explicit portrait and landscape layouts', () => {
+test('all 6 built-in mobile presets define zero-overlap explicit portrait and landscape layouts', () => {
   const profiles = createBuiltinProfiles();
   const byId = new Map(profiles.map((p) => [p.id, p]));
-  const mobileIds = ['mobile-onehand', 'mobile-office', 'mobile-terminal', 'mobile-windows-office'];
+  const mobileIds = [
+    'mobile-onehand',
+    'mobile-office',
+    'mobile-terminal',
+    'mobile-windows-onehand',
+    'mobile-windows-office',
+    'mobile-windows-terminal',
+  ];
   const portraitViewports = [
     [360, 640],
     [375, 667],
@@ -598,4 +612,94 @@ test('KEY_GROUPS covers full server/protocol keyboard without duplicates and pal
   assert.ok(winItems.some((item) => item.label === 'Ctrl+' && item.vk === 0xbb));
   assert.ok(winItems.some((item) => item.label === 'Ctrl-' && item.vk === 0xbd));
   assert.ok(winItems.some((item) => item.label === 'Ctrl+0' && item.vk === 0x30));
+});
+
+test('Windows host hides macOS virtual keys across profiles, palette, modifiers, key catalog, and v5->v6 migration', () => {
+  const macGlyphRe = /[⌘⌃⌥⇧]/;
+  const allBuiltins = createBuiltinProfiles();
+  const winProfiles = getVisibleProfilesForPlatform(allBuiltins, 'windows');
+  const macProfiles = getVisibleProfilesForPlatform(allBuiltins, 'macos');
+
+  assert.equal(winProfiles.length, 5);
+  assert.equal(macProfiles.length, 5);
+  assert.ok(winProfiles.every((p) => p.platform === 'windows'));
+  assert.ok(macProfiles.every((p) => p.platform === 'macos'));
+
+  // Every Windows built-in preset must contain zero Mac modifier glyphs
+  for (const profile of winProfiles) {
+    for (const btn of profile.buttons) {
+      assert.doesNotMatch(btn.label, macGlyphRe, `Windows preset ${profile.id}/${btn.id} has Mac glyph: ${btn.label}`);
+    }
+  }
+
+  // Custom (non-builtin) profiles stay visible on any host platform
+  const withCustom = [...allBuiltins, { id: 'user-1', name: 'My Custom', builtin: false, buttons: [] }];
+  assert.ok(getVisibleProfilesForPlatform(withCustom, 'windows').some((p) => p.id === 'user-1'));
+
+  // Palette on Windows hides 'macos' tab, starts on 'windows', and uses Win/Ctrl/Alt/Shift modifiers
+  const winPalette = getWidgetPaletteGroupsForPlatform('windows');
+  assert.equal(winPalette[0].id, 'windows');
+  assert.equal(winPalette.some((g) => g.id === 'macos'), false);
+  const winModItems = winPalette.find((g) => g.id === 'modifiers')?.items || [];
+  assert.deepEqual(
+    winModItems.map((i) => i.label),
+    ['Ctrl', 'Win', 'Alt', 'Shift']
+  );
+  const winCopyAll = winPalette.find((g) => g.id === 'advanced')?.items.find((i) => i.label === '全选复制');
+  assert.deepEqual(winCopyAll.macroSteps[0].modifiers, [0xa2]);
+
+  // Modifiers, key labels, symbol picks, and combo formatting on Windows contain zero Mac glyphs
+  const winMods = getModifierOptionsForPlatform('windows');
+  assert.deepEqual(
+    winMods.map((m) => m.symbol),
+    ['Ctrl', 'Win', 'Alt', 'Shift']
+  );
+  const winKeyMods = getKeyGroupsForPlatform('windows').find((g) => g.group === 'Modifiers')?.keys || [];
+  for (const k of winKeyMods) {
+    assert.doesNotMatch(k.label, macGlyphRe);
+    assert.doesNotMatch(k.short, macGlyphRe);
+  }
+  const winSymbols = getSymbolQuickPicksForPlatform('windows');
+  for (const sym of winSymbols) {
+    assert.doesNotMatch(sym, macGlyphRe);
+  }
+  assert.equal(vkToShortLabel(0x5b, 'windows'), 'Win');
+  assert.equal(vkToShortLabel(0xa2, 'windows'), 'Ctrl');
+  assert.equal(formatComboLabel([0xa2, 0xa0], 0x53, 'windows'), 'Ctrl+Shift+S');
+  assert.equal(formatComboLabel([0x5b], 0x43, 'macos'), '⌘C');
+
+  // v5 -> v6 migration upgrades mwin-shift label, appends new Windows presets, and switches mismatched Mac active profile
+  withMockLocalStorage((map) => {
+    const legacyWinOffice = JSON.parse(JSON.stringify(allBuiltins.find((p) => p.id === 'mobile-windows-office')));
+    const shiftBtn = legacyWinOffice.buttons.find((b) => b.id === 'mwin-shift');
+    shiftBtn.label = '⇧';
+    const legacyMacOnehand = JSON.parse(JSON.stringify(allBuiltins.find((p) => p.id === 'mobile-onehand')));
+    delete legacyMacOnehand.platform;
+
+    map.set(
+      CUSTOM_BUTTONS_STORAGE_KEY,
+      JSON.stringify({
+        version: 1,
+        builtinPresetsVersion: 5,
+        enabled: true,
+        activeProfileId: 'mobile-onehand',
+        profiles: [legacyMacOnehand, legacyWinOffice],
+      })
+    );
+
+    const migrated = loadCustomButtonsState({ isTouch: true, hostPlatform: 'windows' });
+    assert.equal(migrated.builtinPresetsVersion, BUILTIN_PRESETS_VERSION);
+    assert.equal(migrated.activeProfileId, 'mobile-windows-office');
+    assert.equal(
+      migrated.profiles.find((p) => p.id === 'mobile-windows-office')?.buttons.find((b) => b.id === 'mwin-shift')?.label,
+      'Shift'
+    );
+    assert.ok(migrated.profiles.some((p) => p.id === 'desktop-windows-minimal'));
+    assert.ok(migrated.profiles.some((p) => p.id === 'mobile-windows-onehand'));
+    assert.ok(migrated.profiles.some((p) => p.id === 'mobile-windows-terminal'));
+    assert.equal(
+      isBuiltinProfileMismatchedForHost(migrated.profiles.find((p) => p.id === 'mobile-onehand'), 'windows'),
+      true
+    );
+  });
 });

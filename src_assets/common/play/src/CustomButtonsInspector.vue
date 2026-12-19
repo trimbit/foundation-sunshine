@@ -122,7 +122,7 @@
           <div class="cb-ins-label mb-1">{{ $t('play.custom_modifiers') }}</div>
           <div class="cb-seg">
             <button
-              v-for="m in MODIFIER_OPTIONS"
+              v-for="m in modifierOptions"
               :key="m.vk"
               type="button"
               class="cb-seg-btn"
@@ -143,7 +143,7 @@
             @change="onSelectKeyVk(button, Number($event.target.value))"
           >
             <option v-if="button.type === 'combo'" :value="0">—</option>
-            <optgroup v-for="g in KEY_GROUPS" :key="g.group" :label="g.group">
+            <optgroup v-for="g in keyGroups" :key="g.group" :label="g.group">
               <option v-for="k in g.keys" :key="k.vk" :value="k.vk">
                 {{ k.label }}
               </option>
@@ -227,7 +227,7 @@
             <template v-else>
               <div class="cb-macro-mods">
                 <button
-                  v-for="m in MODIFIER_OPTIONS"
+                  v-for="m in modifierOptions"
                   :key="m.vk"
                   type="button"
                   class="cb-mini-mod"
@@ -238,7 +238,7 @@
                 </button>
               </div>
               <select class="cb-select cb-macro-key" :value="step.vk" @change="onSelectMacroStepVk(step, Number($event.target.value))">
-                <optgroup v-for="g in KEY_GROUPS" :key="g.group" :label="g.group">
+                <optgroup v-for="g in keyGroups" :key="g.group" :label="g.group">
                   <option v-for="k in g.keys" :key="k.vk" :value="k.vk">{{ k.label }}</option>
                 </optgroup>
               </select>
@@ -331,10 +331,10 @@
           <input type="text" class="cb-input" v-model="button.label" maxlength="24" />
         </div>
 
-        <!-- macOS Symbol Quick Picks -->
+        <!-- Host-aware Symbol Quick Picks -->
         <div class="cb-symbol-bar">
           <button
-            v-for="sym in SYMBOL_QUICK_PICKS"
+            v-for="sym in symbolQuickPicks"
             :key="sym"
             type="button"
             class="cb-sym-btn"
@@ -567,7 +567,7 @@
 </template>
 
 <script setup>
-import { ref, watch } from 'vue';
+import { computed, ref, watch } from 'vue';
 import {
   Check,
   Copy,
@@ -584,13 +584,14 @@ import {
 import { codeToWindowsVk } from './moonlight_input.js';
 import {
   CLIENT_ACTION_OPTIONS,
-  KEY_GROUPS,
-  MODIFIER_OPTIONS,
   MOUSE_BUTTON_OPTIONS,
   SCROLL_DIRECTION_OPTIONS,
-  SYMBOL_QUICK_PICKS,
   TONE_OPTIONS,
   formatComboLabel,
+  getKeyGroupsForPlatform,
+  getModifierOptionsForPlatform,
+  getSymbolQuickPicksForPlatform,
+  isWindowsHostPlatform,
   sanitizeMacroStep,
   vkToShortLabel,
 } from './custom_buttons.js';
@@ -613,6 +614,7 @@ const ACTION_TYPES = [
 const props = defineProps({
   open: { type: Boolean, default: false },
   button: { type: Object, default: null },
+  hostPlatform: { type: String, default: '' },
   tab: { type: String, default: 'action' },
   globalOpacity: { type: Number, default: 0.85 },
   canUndo: { type: Boolean, default: false },
@@ -644,6 +646,10 @@ const emit = defineEmits([
 ]);
 
 const isRecordingKey = ref(false);
+const modifierOptions = computed(() => getModifierOptionsForPlatform(props.hostPlatform));
+const keyGroups = computed(() => getKeyGroupsForPlatform(props.hostPlatform));
+const symbolQuickPicks = computed(() => getSymbolQuickPicksForPlatform(props.hostPlatform));
+const primaryModifierVk = computed(() => (isWindowsHostPlatform(props.hostPlatform) ? 0xa2 : 0x5b));
 
 watch(
   () => [props.open, props.button?.id],
@@ -669,19 +675,19 @@ function changeButtonType(btn, nextType) {
   if (nextType === 'key') {
     if (!btn.vk) btn.vk = 0x1b;
     if (btn.trigger === 'switcher') btn.trigger = 'tap';
-    btn.label = vkToShortLabel(btn.vk);
+    btn.label = vkToShortLabel(btn.vk, props.hostPlatform);
   } else if (nextType === 'combo') {
-    if (!btn.modifiers.length) btn.modifiers = [0x5b];
+    if (!btn.modifiers.length) btn.modifiers = [primaryModifierVk.value];
     if (!btn.vk) btn.vk = 0x43;
     btn.trigger = 'tap';
-    btn.label = formatComboLabel(btn.modifiers, btn.vk);
+    btn.label = formatComboLabel(btn.modifiers, btn.vk, props.hostPlatform);
   } else if (nextType === 'macro') {
     btn.trigger = 'tap';
     if (!Array.isArray(btn.macroSteps) || btn.macroSteps.length === 0) {
       btn.macroSteps = [
-        sanitizeMacroStep({ kind: 'combo', modifiers: [0x5b], vk: 0x41 }),
+        sanitizeMacroStep({ kind: 'combo', modifiers: [primaryModifierVk.value], vk: 0x41 }),
         sanitizeMacroStep({ kind: 'delay', delayMs: 60 }),
-        sanitizeMacroStep({ kind: 'combo', modifiers: [0x5b], vk: 0x43 }),
+        sanitizeMacroStep({ kind: 'combo', modifiers: [primaryModifierVk.value], vk: 0x43 }),
       ];
     }
     if (!btn.label || btn.label.length <= 2) btn.label = 'Macro';
@@ -705,13 +711,15 @@ function toggleComboModifier(btn, modVk) {
   const idx = btn.modifiers.indexOf(modVk);
   if (idx >= 0) btn.modifiers.splice(idx, 1);
   else btn.modifiers.push(modVk);
-  btn.label = formatComboLabel(btn.modifiers, btn.vk);
+  btn.label = formatComboLabel(btn.modifiers, btn.vk, props.hostPlatform);
 }
 
 function onSelectKeyVk(btn, vk) {
   emit('push-undo');
   btn.vk = vk;
-  btn.label = btn.type === 'combo' ? formatComboLabel(btn.modifiers, btn.vk) : vkToShortLabel(btn.vk);
+  btn.label = btn.type === 'combo'
+    ? formatComboLabel(btn.modifiers, btn.vk, props.hostPlatform)
+    : vkToShortLabel(btn.vk, props.hostPlatform);
 }
 
 function onSelectMouseButton(btn, mb) {
@@ -742,7 +750,7 @@ function addMacroStep(btn, kind) {
         ? { kind: 'delay', delayMs: 80 }
         : kind === 'text'
           ? { kind: 'text', text: '' }
-          : { kind: 'combo', modifiers: [0x5b], vk: 0x43 }
+          : { kind: 'combo', modifiers: [primaryModifierVk.value], vk: 0x43 }
     )
   );
 }
@@ -785,8 +793,8 @@ function setShapePreset(btn, shape) {
 }
 
 function currentBindingPreview(btn) {
-  if (btn.type === 'combo') return formatComboLabel(btn.modifiers, btn.vk);
-  return vkToShortLabel(btn.vk);
+  if (btn.type === 'combo') return formatComboLabel(btn.modifiers, btn.vk, props.hostPlatform);
+  return vkToShortLabel(btn.vk, props.hostPlatform);
 }
 
 function onRecordKeyDown(e) {
@@ -799,7 +807,7 @@ function onRecordKeyDown(e) {
   if (btn.type === 'key') {
     emit('push-undo');
     btn.vk = vk;
-    btn.label = vkToShortLabel(vk);
+    btn.label = vkToShortLabel(vk, props.hostPlatform);
     isRecordingKey.value = false;
     e.target?.blur?.();
     return;
@@ -815,14 +823,14 @@ function onRecordKeyDown(e) {
     emit('push-undo');
     btn.modifiers = mods;
     btn.vk = vk;
-    btn.label = formatComboLabel(btn.modifiers, btn.vk);
+    btn.label = formatComboLabel(btn.modifiers, btn.vk, props.hostPlatform);
     isRecordingKey.value = false;
     e.target?.blur?.();
   } else if (mods.length > 0) {
     if (JSON.stringify(btn.modifiers) !== JSON.stringify(mods)) {
       emit('push-undo');
       btn.modifiers = mods;
-      btn.label = formatComboLabel(btn.modifiers, btn.vk);
+      btn.label = formatComboLabel(btn.modifiers, btn.vk, props.hostPlatform);
     }
   }
 }

@@ -316,6 +316,7 @@
         :config="hudConfig"
         :hud-state="hudState"
         :has-custom-pos="hudPos.custom"
+        :is-mac-host="isMacHost"
         @close="closeHudCustomizer"
         @set-hud-state="setHudState"
         @reset-position="resetHudPosition"
@@ -344,6 +345,7 @@ import PlayStatusOverlays from './PlayStatusOverlays.vue';
 import {
   CUSTOM_BUTTONS_STORAGE_KEY,
   getRecommendedProfileId,
+  isBuiltinProfileMismatchedForHost,
   isMacHostPlatform,
   loadCustomButtonsState,
   saveCustomButtonsState,
@@ -374,6 +376,7 @@ import {
   applyServerCapabilitiesToForm,
   applySessionStats,
   buildConnectOptions,
+  buildStreamingViewportContent,
   computeEffectiveBackgroundFpsCap,
   computeKeyboardLift,
   computeLogicalResolution,
@@ -711,14 +714,19 @@ function syncWindowMetrics() {
   measurePortraitSplitTopInset();
 }
 
-function buildStreamingViewportContent(baseContent) {
-  const tokens = String(baseContent || 'width=device-width, initial-scale=1.0, viewport-fit=cover')
-    .split(',')
-    .map((part) => part.trim())
-    .filter(Boolean)
-    .filter((part) => !/^maximum-scale\s*=/i.test(part) && !/^user-scalable\s*=/i.test(part));
-  tokens.push('maximum-scale=1.0', 'user-scalable=no');
-  return tokens.join(', ');
+function getPrimaryViewportMeta() {
+  if (typeof document === 'undefined') return null;
+  const metas = Array.from(document.querySelectorAll('meta[name="viewport"]'));
+  if (metas.length === 0) return null;
+  const primary =
+    metas.find((meta) => /viewport-fit\s*=\s*cover/i.test(meta.getAttribute('content') || '')) ||
+    metas[metas.length - 1];
+  for (const meta of metas) {
+    if (meta !== primary) {
+      meta.remove();
+    }
+  }
+  return primary;
 }
 
 function applyStreamingDocumentChrome(streaming) {
@@ -737,7 +745,7 @@ function applyStreamingDocumentChrome(streaming) {
       themeMeta.setAttribute('content', defaultThemeColor || '#0f172a');
     }
   }
-  const viewportMeta = document.querySelector('meta[name="viewport"]');
+  const viewportMeta = getPrimaryViewportMeta();
   if (viewportMeta) {
     if (streaming) {
       const current = viewportMeta.getAttribute('content') || '';
@@ -1085,11 +1093,14 @@ async function loadConfig() {
     serverConfig.hostName = typeof cfg.hostName === 'string' ? cfg.hostName.trim() : '';
     serverConfig.platform = typeof cfg.platform === 'string' ? cfg.platform.trim().toLowerCase() : '';
     serverConfig.capabilities = normalizeServerCapabilities(cfg);
-    if (!hadSavedCustomButtons && serverConfig.platform) {
-      customButtonsState.activeProfileId = getRecommendedProfileId(customButtonsState.profiles, {
-        isTouch: isCoarsePointer,
-        hostPlatform: serverConfig.platform,
-      });
+    if (serverConfig.platform) {
+      const activeProf = customButtonsState.profiles.find((p) => p.id === customButtonsState.activeProfileId);
+      if (!hadSavedCustomButtons || !activeProf || isBuiltinProfileMismatchedForHost(activeProf, serverConfig.platform)) {
+        customButtonsState.activeProfileId = getRecommendedProfileId(customButtonsState.profiles, {
+          isTouch: isCoarsePointer,
+          hostPlatform: serverConfig.platform,
+        });
+      }
     }
     serverConfig.apps = Array.isArray(cfg.apps) ? cfg.apps : [];
     serverConfig.codecs = Array.isArray(cfg.codecs) && cfg.codecs.length > 0 ? cfg.codecs : ['h264'];
@@ -1656,16 +1667,14 @@ async function startStream(opts = {}) {
     activeBackgroundFpsCap = 0;
     syncBackgroundFpsCap({ immediate: true });
     connectionLost.value = false;
-    const adoptedActiveResolution =
-      Boolean(resolvedDim.lockedToActive) ||
-      (result.negotiated?.width > 0 &&
-        result.negotiated?.height > 0 &&
-        (result.negotiated.width !== width || result.negotiated.height !== height));
+    const adoptedActiveResolution = Boolean(resolvedDim.lockedToActive);
     if (adoptedActiveResolution) {
       multiSessionResizeLocked.value = true;
       const nw = result.negotiated?.width || width;
       const nh = result.negotiated?.height || height;
       showHudToast(t('play.active_resolution_adopted_toast', { res: `${nw}×${nh}` }));
+    } else {
+      multiSessionResizeLocked.value = false;
     }
     if (!isReconnect) {
       closeActiveDrawer('hud', { restoreFocus: false });
@@ -1967,6 +1976,10 @@ function fitWindowNow() {
   if (!session) return;
   syncWindowMetrics();
   const target = windowResolution.value;
+  form.resolution = 'window';
+  if (!form.dynamicResize) {
+    form.dynamicResize = true;
+  }
   clearTimeout(resizeTimer);
   resizeTimer = null;
   manualResizePending = true;

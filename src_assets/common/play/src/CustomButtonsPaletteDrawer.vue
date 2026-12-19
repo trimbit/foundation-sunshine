@@ -32,7 +32,7 @@
 
     <div class="cb-palette-tabs">
       <button
-        v-for="g in WIDGET_PALETTE_GROUPS"
+        v-for="g in paletteGroups"
         :key="g.id"
         type="button"
         class="cb-seg-btn"
@@ -62,12 +62,13 @@
 </template>
 
 <script setup>
-import { computed, ref } from 'vue';
+import { computed, ref, watch } from 'vue';
 import { GripVertical, Plus, X } from 'lucide-vue-next';
-import { WIDGET_PALETTE_GROUPS } from './custom_buttons.js';
+import { getWidgetPaletteGroupsForPlatform } from './custom_buttons.js';
 
-defineProps({
+const props = defineProps({
   open: { type: Boolean, default: false },
+  hostPlatform: { type: String, default: '' },
   dragging: { type: Boolean, default: false },
   panelStyle: { type: Object, default: () => ({}) },
   onPanelEl: { type: Function, default: null },
@@ -75,10 +76,21 @@ defineProps({
 
 const emit = defineEmits(['close', 'panel-pointerdown', 'reset-panel-position', 'add-blank', 'add-template']);
 
-const activePaletteGroup = ref(WIDGET_PALETTE_GROUPS[0].id);
+const paletteGroups = computed(() => getWidgetPaletteGroupsForPlatform(props.hostPlatform));
+const activePaletteGroup = ref(paletteGroups.value[0]?.id || '');
+
+watch(
+  paletteGroups,
+  (groups) => {
+    if (!groups.some((g) => g.id === activePaletteGroup.value)) {
+      activePaletteGroup.value = groups[0]?.id || '';
+    }
+  },
+  { immediate: true }
+);
 
 const currentPaletteItems = computed(() => {
-  const g = WIDGET_PALETTE_GROUPS.find((item) => item.id === activePaletteGroup.value);
+  const g = paletteGroups.value.find((item) => item.id === activePaletteGroup.value);
   return g ? g.items : [];
 });
 </script>

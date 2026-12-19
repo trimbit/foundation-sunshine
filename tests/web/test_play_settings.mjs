@@ -13,6 +13,7 @@ import {
   applyServerCapabilitiesToForm,
   applySessionStats,
   buildConnectOptions,
+  buildStreamingViewportContent,
   clampHudRectPosition,
   clampStreamFps,
   clampViewportPan,
@@ -784,5 +785,20 @@ test('background FPS limit settings normalize cleanly and compute effective caps
   assert.equal(
     computeEffectiveBackgroundFpsCap({ mode: 'blur', backgroundFps: 30, streamFps: 15, isHidden: true, hasFocus: false }),
     0
+  );
+});
+
+test('buildStreamingViewportContent preserves viewport-fit=cover and disables pinch zoom without duplicate tokens', () => {
+  assert.equal(
+    buildStreamingViewportContent('width=device-width, initial-scale=1.0'),
+    'width=device-width, initial-scale=1.0, viewport-fit=cover, maximum-scale=1.0, user-scalable=no'
+  );
+  assert.equal(
+    buildStreamingViewportContent('width=device-width, initial-scale=1.0, viewport-fit=auto, user-scalable=yes'),
+    'width=device-width, initial-scale=1.0, viewport-fit=cover, maximum-scale=1.0, user-scalable=no'
+  );
+  assert.equal(
+    buildStreamingViewportContent(''),
+    'width=device-width, initial-scale=1.0, viewport-fit=cover, maximum-scale=1.0, user-scalable=no'
   );
 });

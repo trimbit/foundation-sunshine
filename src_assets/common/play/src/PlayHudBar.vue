@@ -90,6 +90,7 @@
       class="play-hud-pill play-hud-pill-compact"
       :class="{
         'play-hud-dragging': hudDragging,
+        'play-hud-pill-scrollable': pillScrollFade.scrollable,
         'play-hud-pill-fade-left': pillScrollFade.left,
         'play-hud-pill-fade-right': pillScrollFade.right,
       }"
@@ -202,6 +203,7 @@
       class="play-hud-pill"
       :class="{
         'play-hud-dragging': hudDragging,
+        'play-hud-pill-scrollable': pillScrollFade.scrollable,
         'play-hud-pill-fade-left': pillScrollFade.left,
         'play-hud-pill-fade-right': pillScrollFade.right,
       }"
@@ -411,7 +413,7 @@
           @click="onHudAction(() => emit('toggle-hud-keys'))"
           :title="$t('play.mobile_toolbar')"
         >
-          ⌘
+          {{ isMacHost ? '⌘' : 'Win' }}
         </button>
 
         <!-- Custom Buttons Split Control: main toggles on/off, caret / long-press opens Custom Buttons Popover -->
@@ -728,11 +730,11 @@
               {{ customButtonsEnabled ? $t('play.custom_enabled') : $t('play.custom_disabled') }}
             </button>
           </div>
-          <div v-if="customButtonsState?.profiles?.length" class="play-pop-sub">
+          <div v-if="visibleCustomProfiles.length" class="play-pop-sub">
             <div class="play-pop-subtitle mb-1">{{ $t('play.custom_profile') }}</div>
             <div class="play-pop-chips">
               <button
-                v-for="p in customButtonsState.profiles"
+                v-for="p in visibleCustomProfiles"
                 :key="p.id"
                 type="button"
                 class="play-pop-chip"
@@ -870,10 +872,18 @@
         R
       </button>
       <span class="play-mbar-sep"></span>
-      <button type="button" class="play-mbtn" :class="{ active: stickyMods.cmd }" @click="emit('toggle-sticky-mod', 'cmd', 0x5b)">⌘</button>
-      <button type="button" class="play-mbtn" :class="{ active: stickyMods.ctrl }" @click="emit('toggle-sticky-mod', 'ctrl', 0xa2)">⌃</button>
-      <button type="button" class="play-mbtn" :class="{ active: stickyMods.alt }" @click="emit('toggle-sticky-mod', 'alt', 0xa4)">⌥</button>
-      <button type="button" class="play-mbtn" :class="{ active: stickyMods.shift }" @click="emit('toggle-sticky-mod', 'shift', 0xa0)">⇧</button>
+      <template v-if="isMacHost">
+        <button type="button" class="play-mbtn" :class="{ active: stickyMods.cmd }" @click="emit('toggle-sticky-mod', 'cmd', 0x5b)">⌘</button>
+        <button type="button" class="play-mbtn" :class="{ active: stickyMods.ctrl }" @click="emit('toggle-sticky-mod', 'ctrl', 0xa2)">⌃</button>
+        <button type="button" class="play-mbtn" :class="{ active: stickyMods.alt }" @click="emit('toggle-sticky-mod', 'alt', 0xa4)">⌥</button>
+        <button type="button" class="play-mbtn" :class="{ active: stickyMods.shift }" @click="emit('toggle-sticky-mod', 'shift', 0xa0)">⇧</button>
+      </template>
+      <template v-else>
+        <button type="button" class="play-mbtn" :class="{ active: stickyMods.ctrl }" @click="emit('toggle-sticky-mod', 'ctrl', 0xa2)">Ctrl</button>
+        <button type="button" class="play-mbtn" :class="{ active: stickyMods.cmd }" @click="emit('toggle-sticky-mod', 'cmd', 0x5b)">Win</button>
+        <button type="button" class="play-mbtn" :class="{ active: stickyMods.alt }" @click="emit('toggle-sticky-mod', 'alt', 0xa4)">Alt</button>
+        <button type="button" class="play-mbtn" :class="{ active: stickyMods.shift }" @click="emit('toggle-sticky-mod', 'shift', 0xa0)">Shift</button>
+      </template>
       <span class="play-mbar-sep"></span>
       <button type="button" class="play-mbtn" @click="emit('tap-key', 0x1b)">Esc</button>
       <button type="button" class="play-mbtn" @click="emit('tap-key', 0x09)">Tab</button>
@@ -941,6 +951,7 @@ import {
   hasAnyVisibleStat,
   updateHudStatWidthState,
 } from './hud_config.js';
+import { getVisibleProfilesForPlatform, isMacHostPlatform } from './custom_buttons.js';
 import {
   RESOLUTION_MAX_HEIGHT,
   RESOLUTION_MAX_WIDTH,
@@ -1057,7 +1068,15 @@ const customResWidth = ref(1920);
 const customResHeight = ref(1080);
 const disconnectArmed = ref(false);
 const localToast = ref('');
-const pillScrollFade = reactive({ left: false, right: false });
+const pillScrollFade = reactive({ left: false, right: false, scrollable: false });
+let pillResizeObserver = null;
+
+const isMacHost = computed(
+  () => !props.serverConfig?.platform || isMacHostPlatform(props.serverConfig.platform)
+);
+const visibleCustomProfiles = computed(() =>
+  getVisibleProfilesForPlatform(props.customButtonsState?.profiles || [], props.serverConfig?.platform || '')
+);
 
 let hudDragSession = null;
 let lastDragMovedAt = 0;
@@ -1681,26 +1700,53 @@ watch(
 function updatePillScrollFade() {
   const el = pillRef.value;
   if (!el) {
+    pillScrollFade.scrollable = false;
     pillScrollFade.left = false;
     pillScrollFade.right = false;
     return;
   }
   const maxScroll = el.scrollWidth - el.clientWidth;
   if (maxScroll <= 4) {
+    pillScrollFade.scrollable = false;
     pillScrollFade.left = false;
     pillScrollFade.right = false;
     return;
   }
+  pillScrollFade.scrollable = true;
   pillScrollFade.left = el.scrollLeft > 4;
   pillScrollFade.right = el.scrollLeft < maxScroll - 4;
 }
 
 watch(
-  [visibleHudButtons, () => props.hudState, () => props.windowSize?.width, () => props.hudConfig?.scale],
+  [
+    visibleHudButtons,
+    hudHasVisibleStats,
+    () => props.hudState,
+    () => props.windowSize?.width,
+    () => props.windowSize?.height,
+    () => props.hudConfig?.scale,
+    () => props.customButtonsEnabled,
+    () => props.customButtonsEditing,
+    () => props.viewportScale,
+  ],
   () => {
     nextTick(updatePillScrollFade);
   }
 );
+
+watch(pillRef, (el) => {
+  if (pillResizeObserver) {
+    pillResizeObserver.disconnect();
+    pillResizeObserver = null;
+  }
+  if (el && typeof ResizeObserver !== 'undefined') {
+    pillResizeObserver = new ResizeObserver(() => {
+      updatePillScrollFade();
+    });
+    pillResizeObserver.observe(el);
+  }
+  nextTick(updatePillScrollFade);
+});
 
 /* ---------- Orientation-Aware Normalized Positioning & Drag ---------- */
 
@@ -1976,6 +2022,10 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
+  if (pillResizeObserver) {
+    pillResizeObserver.disconnect();
+    pillResizeObserver = null;
+  }
   clearAutoHideTimer();
   clearEdgeHideTimer();
   clearHudLongPress();
@@ -2015,6 +2065,9 @@ watch(
   flex-direction: column;
   align-items: center;
   gap: 6px;
+  width: max-content;
+  max-width: calc(100vw - 16px - env(safe-area-inset-left) - env(safe-area-inset-right));
+  box-sizing: border-box;
   pointer-events: none;
   contain: layout style;
 }
@@ -2031,6 +2084,9 @@ watch(
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
   transition: transform 220ms cubic-bezier(0.22, 1, 0.36, 1), opacity 190ms ease;
 }
 
@@ -2269,6 +2325,8 @@ watch(
   justify-content: center;
   width: calc(36px * var(--hud-scale, 1));
   height: calc(36px * var(--hud-scale, 1));
+  margin: 0;
+  padding: 0;
   padding: 0;
   border-radius: var(--play-radius-pill);
   border: 1px solid var(--play-border-strong);
@@ -2401,9 +2459,16 @@ watch(
   user-select: none;
   -webkit-user-select: none;
   cursor: grab !important;
+  box-sizing: border-box;
   display: inline-flex;
   align-items: center;
+  justify-content: flex-start;
   flex-wrap: nowrap;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-x: contain;
   gap: calc(5px * var(--hud-scale, 1));
   padding: calc(5px * var(--hud-scale, 1)) calc(10px * var(--hud-scale, 1));
   border-radius: var(--play-radius-pill);
@@ -2415,9 +2480,29 @@ watch(
   font-size: calc(12px * var(--hud-scale, 1));
   box-shadow: var(--play-shadow-bar);
   opacity: var(--hud-opacity, 0.95);
-  max-width: calc(100vw - 16px - env(safe-area-inset-left) - env(safe-area-inset-right));
+  max-width: 100%;
+  min-width: 0;
   contain: layout style;
   transition: opacity 180ms ease, border-color 140ms ease;
+}
+
+.play-hud-pill.play-hud-pill-scrollable {
+  touch-action: pan-x;
+}
+
+.play-hud-pill-fade-left {
+  -webkit-mask-image: linear-gradient(to right, transparent 0, #000 16px, #000 100%);
+  mask-image: linear-gradient(to right, transparent 0, #000 16px, #000 100%);
+}
+
+.play-hud-pill-fade-right {
+  -webkit-mask-image: linear-gradient(to right, #000 0, #000 calc(100% - 16px), transparent 100%);
+  mask-image: linear-gradient(to right, #000 0, #000 calc(100% - 16px), transparent 100%);
+}
+
+.play-hud-pill-fade-left.play-hud-pill-fade-right {
+  -webkit-mask-image: linear-gradient(to right, transparent 0, #000 16px, #000 calc(100% - 16px), transparent 100%);
+  mask-image: linear-gradient(to right, transparent 0, #000 16px, #000 calc(100% - 16px), transparent 100%);
 }
 
 .play-hud-pill::-webkit-scrollbar {
@@ -2555,6 +2640,8 @@ watch(
   justify-content: center;
   width: calc(28px * var(--hud-scale, 1));
   height: calc(28px * var(--hud-scale, 1));
+  margin: 0;
+  padding: 0;
   border-radius: 999px;
   border: none;
   background: rgba(255, 255, 255, 0.08);
@@ -2621,6 +2708,7 @@ watch(
   align-items: center;
   justify-content: center;
   height: 100%;
+  margin: 0;
   border: none;
   background: transparent;
   color: #f8fafc;
@@ -2984,6 +3072,7 @@ watch(
 .play-hud-vkeys-bar {
   pointer-events: auto;
   cursor: default !important;
+  box-sizing: border-box;
   display: inline-flex;
   align-items: center;
   gap: 4px;
@@ -3048,34 +3137,12 @@ watch(
   }
 
   .play-hud-pill {
-    flex-wrap: nowrap;
-    justify-content: flex-start;
-    overflow-x: auto;
-    overflow-y: hidden;
-    scrollbar-width: none;
-    -webkit-overflow-scrolling: touch;
-    overscroll-behavior-x: contain;
     touch-action: pan-x;
     gap: calc(5px * var(--hud-scale, 1));
     padding: calc(4px * var(--hud-scale, 1)) calc(8px * var(--hud-scale, 1));
-    max-width: calc(100vw - 12px - env(safe-area-inset-left) - env(safe-area-inset-right));
+    max-width: 100%;
     border-radius: var(--play-radius-pill);
     font-size: calc(11px * var(--hud-scale, 1));
-  }
-
-  .play-hud-pill-fade-left {
-    -webkit-mask-image: linear-gradient(to right, transparent 0, #000 16px, #000 100%);
-    mask-image: linear-gradient(to right, transparent 0, #000 16px, #000 100%);
-  }
-
-  .play-hud-pill-fade-right {
-    -webkit-mask-image: linear-gradient(to right, #000 0, #000 calc(100% - 16px), transparent 100%);
-    mask-image: linear-gradient(to right, #000 0, #000 calc(100% - 16px), transparent 100%);
-  }
-
-  .play-hud-pill-fade-left.play-hud-pill-fade-right {
-    -webkit-mask-image: linear-gradient(to right, transparent 0, #000 16px, #000 calc(100% - 16px), transparent 100%);
-    mask-image: linear-gradient(to right, transparent 0, #000 16px, #000 calc(100% - 16px), transparent 100%);
   }
 
   .play-hud-pill-compact {

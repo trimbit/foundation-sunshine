@@ -436,7 +436,7 @@
       <div class="play-drawer-section">
         <div class="play-drawer-chips">
           <button type="button" class="play-chip" :class="{ active: form.swapCtrlMeta }" @click="form.swapCtrlMeta = !form.swapCtrlMeta">
-            Ctrl ⇄ Cmd
+            {{ isMacHost ? 'Ctrl ⇄ Cmd' : 'Ctrl ⇄ Win' }}
           </button>
           <button type="button" class="play-chip" :class="{ active: form.swapMouseButtons }" @click="form.swapMouseButtons = !form.swapMouseButtons">
             {{ $t('play.swap_mouse_buttons') }}
@@ -560,7 +560,7 @@
         <div class="play-drawer-label">{{ $t('play.custom_profile') }}</div>
         <div class="play-drawer-chips">
           <button
-            v-for="p in customButtonsState.profiles"
+            v-for="p in visibleCustomProfiles"
             :key="p.id"
             type="button"
             class="play-chip"
@@ -921,7 +921,7 @@
               </span>
               <span class="play-qs-btn-icon">
                 <template v-if="btnId === 'scaleMode'">1:1</template>
-                <template v-else-if="btnId === 'vkeys'">⌘</template>
+                <template v-else-if="btnId === 'vkeys'">{{ isMacHost ? '⌘' : 'Win' }}</template>
                 <component v-else :is="BUTTON_ICONS[btnId]" :size="13" />
               </span>
               <span class="play-qs-btn-name">{{ $t(BUTTON_MAP[btnId]?.i18nKey || btnId) }}</span>
@@ -990,6 +990,7 @@ import {
   VolumeX,
 } from 'lucide-vue-next';
 import PlayDrawer from './PlayDrawer.vue';
+import { getVisibleProfilesForPlatform } from './custom_buttons.js';
 import {
   HUD_AUTO_HIDE_OPTIONS,
   HUD_BUTTON_ITEMS,
@@ -1230,6 +1231,9 @@ function onConfirmSleepHost() {
 /* ---------- Embedded HUD Customization Helpers ---------- */
 
 const activeAccentHex = computed(() => resolveAccentHex(props.hudConfig));
+const visibleCustomProfiles = computed(() =>
+  getVisibleProfilesForPlatform(props.customButtonsState?.profiles || [], props.serverConfig?.platform || '')
+);
 
 const edgeMode = computed(() => getHudEdgeMode(props.hudConfig));
 

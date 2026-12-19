@@ -856,6 +856,27 @@ export function computeWindowResolution(
   return { width: w, height: h };
 }
 
+export function buildStreamingViewportContent(baseContent) {
+  const tokens = String(baseContent || 'width=device-width, initial-scale=1.0, viewport-fit=cover')
+    .split(',')
+    .map((part) => part.trim())
+    .filter(Boolean)
+    .filter(
+      (part) =>
+        !/^maximum-scale\s*=/i.test(part) &&
+        !/^user-scalable\s*=/i.test(part) &&
+        !/^viewport-fit\s*=/i.test(part)
+    );
+  if (!tokens.some((part) => /^width\s*=/i.test(part))) {
+    tokens.unshift('width=device-width');
+  }
+  if (!tokens.some((part) => /^initial-scale\s*=/i.test(part))) {
+    tokens.push('initial-scale=1.0');
+  }
+  tokens.push('viewport-fit=cover', 'maximum-scale=1.0', 'user-scalable=no');
+  return tokens.join(', ');
+}
+
 export function resolveStreamDimensions(form, windowResolution, activeResolution = null) {
   const activeW = Math.round(Number(activeResolution?.width) || 0) & ~1;
   const activeH = Math.round(Number(activeResolution?.height) || 0) & ~1;

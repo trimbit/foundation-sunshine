@@ -44,6 +44,26 @@ body {
   -webkit-font-smoothing: antialiased;
 }
 
+button,
+input,
+optgroup,
+select,
+textarea {
+  margin: 0;
+  font-family: inherit;
+  font-size: inherit;
+  line-height: inherit;
+}
+
+button,
+select {
+  text-transform: none;
+}
+
+svg {
+  vertical-align: middle;
+}
+
 .play-navbar {
   background: rgba(18, 22, 31, 0.94);
   border-bottom: 1px solid var(--bs-border-color);

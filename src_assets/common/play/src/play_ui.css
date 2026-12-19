@@ -86,11 +86,29 @@ body.play-streaming-active {
 
 /* Ensure native form controls & scrollbars inside dark Web Play overlays always render dark */
 .play-shell-drawer,
+.play-hud-wrapper,
 .play-hud-bar,
 .play-hud-popover,
 .cb-layer,
 .cb-modal {
   color-scheme: dark;
+}
+
+/* Self-contained control baseline so HUD/drawers render identically with or without Bootstrap Reboot */
+:where(.play-hud-wrapper, .play-shell-drawer, .cb-layer, .cb-modal) :where(button, input, optgroup, select, textarea) {
+  margin: 0;
+  font-family: inherit;
+  font-size: inherit;
+  line-height: inherit;
+}
+
+:where(.play-hud-wrapper, .play-shell-drawer, .cb-layer, .cb-modal) :where(button) {
+  padding: 0;
+  text-transform: none;
+}
+
+:where(.play-hud-wrapper, .play-shell-drawer, .cb-layer, .cb-modal) :where(svg) {
+  vertical-align: middle;
 }
 
 /* Harmonize range sliders inside Web Play drawers/panels with chosen accent */
@@ -129,6 +147,8 @@ body.play-streaming-active {
   justify-content: center;
   width: 28px;
   height: 28px;
+  margin: 0;
+  padding: 0;
   border-radius: var(--play-radius-pill);
   border: 1px solid transparent;
   background: var(--play-surface-control);
