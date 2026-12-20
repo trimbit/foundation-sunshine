@@ -92,6 +92,11 @@ namespace input {
 }  // namespace input
 
 namespace webrtc {
+  host_displays_snapshot_t
+  list_host_displays() {
+    return {};
+  }
+
   std::vector<app_summary_t>
   list_apps() {
     return { { "0", "Desktop" } };
