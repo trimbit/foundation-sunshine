@@ -1087,6 +1087,15 @@ namespace web_files {
       }
     }
 
+    // Reject invalid/reserved path segments lexically before touching the OS filesystem
+    // (on Windows, Win32 GetFileAttributesW fails with ERROR_INVALID_NAME on chars like '<'/'>').
+    if (const auto lexical_rel = relative_within_root(root_dir, candidate);
+        lexical_rel && has_invalid_dir_segment(*lexical_rel)) {
+      res.http_status = 400;
+      res.error = "Invalid or reserved directory path segment is not allowed";
+      return res;
+    }
+
     // Shared validator reused for both pre-create (weakly_canonical) and post-create (canonical) passes.
     auto validate_dir = [&](const fs::path &target, fs::path &rel_out) -> bool {
       if (!is_same_or_descendant_path(root_dir, target)) {
