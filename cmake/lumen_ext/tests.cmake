@@ -40,6 +40,7 @@ add_executable(webrtc_transport_unit_tests
         ${CMAKE_SOURCE_DIR}/src/webrtc/webrtc_pacer.cpp
         ${CMAKE_SOURCE_DIR}/src/webrtc/webrtc_protocol.cpp
         ${CMAKE_SOURCE_DIR}/src/webrtc/webrtc_rtp.cpp
+        ${CMAKE_SOURCE_DIR}/src/webrtc/webrtc_startup_idr.cpp
         ${CMAKE_SOURCE_DIR}/src/webrtc/webrtc_transport.cpp
         ${CMAKE_SOURCE_DIR}/src/clipboard_bridge.cpp
         ${CMAKE_SOURCE_DIR}/src/clipboard_blob_store.cpp

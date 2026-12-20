@@ -399,6 +399,31 @@ test('sanitizeButton and JSON export/import preserve optional dual-orientation l
     layouts: { portrait: null, landscape: {} },
   });
   assert.equal(badLayoutsBtn.layouts, undefined);
+
+  // syncOrientationSize aligns both layout entries' width/height and survives export/import
+  const syncedBtn = sanitizeButton({
+    id: 'synced',
+    label: 'D',
+    type: 'key',
+    vk: 0x44,
+    xPct: 10,
+    yPct: 75,
+    width: 60,
+    height: 46,
+    syncOrientationSize: true,
+    layouts: {
+      landscape: { xPct: 10, yPct: 75, width: 50, height: 38 },
+      portrait: { xPct: 15, yPct: 82, width: 54, height: 40 },
+    },
+  });
+  assert.equal(syncedBtn.syncOrientationSize, true);
+  assert.deepEqual(syncedBtn.layouts.landscape, { xPct: 10, yPct: 75, width: 60, height: 46 });
+  assert.deepEqual(syncedBtn.layouts.portrait, { xPct: 15, yPct: 82, width: 60, height: 46 });
+
+  const reimported = parseImportedProfileJson(exportProfileJson({ name: 'Synced', buttons: [syncedBtn] }));
+  assert.equal(reimported.buttons[0].syncOrientationSize, true);
+  assert.equal(reimported.buttons[0].layouts.landscape.width, 60);
+  assert.equal(reimported.buttons[0].layouts.portrait.width, 60);
 });
 
 test('all 6 built-in mobile presets define zero-overlap explicit portrait and landscape layouts', () => {
@@ -701,5 +726,98 @@ test('Windows host hides macOS virtual keys across profiles, palette, modifiers,
       isBuiltinProfileMismatchedForHost(migrated.profiles.find((p) => p.id === 'mobile-onehand'), 'windows'),
       true
     );
+  });
+});
+
+test('multi-dock model, v7->v8 builtin migration, and draggable pinned buttons round-trip cleanly', () => {
+  assert.equal(sanitizeButton({ label: 'A', dockId: 'dock-1' }).dockId, 'dock-1');
+  assert.equal(sanitizeButton({ label: 'A', dockId: 'dock-1' }).placement, 'drawer');
+  assert.equal(sanitizeButton({ label: 'C' }).dockId, null);
+  assert.equal(sanitizeButton({ label: 'C' }).placement, 'pinned');
+
+  // Every built-in profile has 1-2 docks, unlocked draggable outside buttons, and folded dock buttons
+  const builtins = createBuiltinProfiles();
+  for (const profile of builtins) {
+    assert.ok(Array.isArray(profile.docks) && profile.docks.length >= 1, `${profile.id} should define docks`);
+    const pinned = profile.buttons.filter((b) => !b.dockId);
+    const docked = profile.buttons.filter((b) => Boolean(b.dockId));
+    assert.ok(pinned.length >= 2 && pinned.length <= 4, `${profile.id} pinned count ${pinned.length}`);
+    assert.ok(docked.length >= 2, `${profile.id} docked count ${docked.length}`);
+    assert.ok(profile.buttons.every((b) => b.locked === false), `${profile.id} all buttons (pinned and docked) should be freely adjustable`);
+  }
+  // Mobile office / terminal ship with 2 independent collapsible docks (left + right)
+  assert.equal(builtins.find((p) => p.id === 'mobile-office')?.docks.length, 2);
+  assert.equal(builtins.find((p) => p.id === 'mobile-terminal')?.docks.length, 2);
+
+  // Legacy profile with placement='drawer' and no docks auto-synthesizes a default dock
+  const upgradedLegacy = sanitizeProfile({
+    id: 'legacy-1',
+    name: 'Legacy',
+    buttons: [
+      { id: 'b1', label: 'Esc', placement: 'pinned' },
+      { id: 'b2', label: 'Tab', placement: 'drawer' },
+    ],
+  });
+  assert.equal(upgradedLegacy.docks.length, 1);
+  assert.equal(upgradedLegacy.buttons[1].dockId, upgradedLegacy.docks[0].id);
+
+  // v6/v7 -> v8 migration upgrades built-in profiles into multi-dock while preserving custom profiles
+  withMockLocalStorage((map) => {
+    const v6Desktop = JSON.parse(JSON.stringify(builtins.find((p) => p.id === 'desktop-shortcuts')));
+    delete v6Desktop.docks;
+    for (const b of v6Desktop.buttons) {
+      delete b.dockId;
+      delete b.placement;
+      b.locked = true;
+    }
+    const customProf = {
+      id: 'user-custom-1',
+      name: 'My Daily',
+      builtin: false,
+      docks: [
+        { id: 'd-a', label: '左侧', xPct: 2, yPct: 35, autoCollapse: true },
+        { id: 'd-b', label: '悬浮', xPct: 55, yPct: 72, autoCollapse: false },
+      ],
+      buttons: [
+        { id: 'u-1', label: 'Esc', type: 'key', vk: 0x1b, xPct: 10, yPct: 20, dockId: null },
+        { id: 'u-2', label: 'Tab', type: 'key', vk: 0x09, xPct: 20, yPct: 20, dockId: 'd-b' },
+      ],
+    };
+
+    map.set(
+      CUSTOM_BUTTONS_STORAGE_KEY,
+      JSON.stringify({
+        version: 1,
+        builtinPresetsVersion: 6,
+        enabled: true,
+        idleDimSeconds: 0,
+        activeProfileId: 'desktop-shortcuts',
+        profiles: [v6Desktop, customProf],
+      })
+    );
+
+    const migrated = loadCustomButtonsState({ isTouch: false, hostPlatform: 'macos' });
+    assert.equal(migrated.builtinPresetsVersion, BUILTIN_PRESETS_VERSION);
+    assert.equal(migrated.idleDim, false);
+    const desk = migrated.profiles.find((p) => p.id === 'desktop-shortcuts');
+    assert.equal(desk.docks.length, 1);
+    assert.equal(desk.buttons.find((b) => b.id === 'ds-sw')?.dockId, null);
+    assert.equal(desk.buttons.find((b) => b.id === 'ds-sw')?.locked, false);
+    assert.equal(desk.buttons.find((b) => b.id === 'ds-close')?.dockId, 'dock-win');
+
+    // Multi-dock positions and transient _open stripping persist cleanly
+    const userCustom = migrated.profiles.find((p) => p.id === 'user-custom-1');
+    assert.equal(userCustom.docks.length, 2);
+    userCustom.docks[1]._open = true;
+    migrated.idleDim = true;
+    saveCustomButtonsState(migrated);
+
+    const reloaded = loadCustomButtonsState({ isTouch: false, hostPlatform: 'macos' });
+    assert.equal(reloaded.idleDim, true);
+    const reloadedCustom = reloaded.profiles.find((p) => p.id === 'user-custom-1');
+    assert.equal(reloadedCustom.docks.length, 2);
+    assert.equal(reloadedCustom.docks[1].xPct, 55);
+    assert.equal(reloadedCustom.docks[1].yPct, 72);
+    assert.equal(reloadedCustom.docks[1]._open, undefined);
   });
 });

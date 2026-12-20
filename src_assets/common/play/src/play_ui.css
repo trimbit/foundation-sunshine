@@ -35,9 +35,9 @@
   --play-blur-panel: none;
   --play-blur-bar: none;
   --play-blur-subtle: none;
-  --play-shadow-drawer: 0 20px 50px rgba(0, 0, 0, 0.52), inset 0 1px 0 rgba(255, 255, 255, 0.08);
-  --play-shadow-panel: 0 16px 40px rgba(0, 0, 0, 0.48), inset 0 1px 0 rgba(255, 255, 255, 0.07);
-  --play-shadow-bar: 0 8px 24px rgba(0, 0, 0, 0.42), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  --play-shadow-drawer: 0 8px 24px rgba(0, 0, 0, 0.44), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  --play-shadow-panel: 0 6px 18px rgba(0, 0, 0, 0.4), inset 0 1px 0 rgba(255, 255, 255, 0.07);
+  --play-shadow-bar: 0 4px 12px rgba(0, 0, 0, 0.36), inset 0 1px 0 rgba(255, 255, 255, 0.08);
 
   /* Typography & Semantic Colors */
   --play-text: #f4f4f6;
@@ -84,7 +84,9 @@ body.play-streaming-active {
   touch-action: manipulation;
 }
 
-/* Ensure native form controls & scrollbars inside dark Web Play overlays always render dark */
+/* Ensure native form controls & scrollbars inside dark Web Play overlays always render dark
+ * and restore default pointer cursor inside overlays even when `.play-stage.play-hide-cursor`
+ * hides the cursor on the video surface. */
 .play-shell-drawer,
 .play-hud-wrapper,
 .play-hud-bar,
@@ -92,6 +94,7 @@ body.play-streaming-active {
 .cb-layer,
 .cb-modal {
   color-scheme: dark;
+  cursor: default;
 }
 
 /* Self-contained control baseline so HUD/drawers render identically with or without Bootstrap Reboot */
@@ -153,7 +156,7 @@ body.play-streaming-active {
   border: 1px solid transparent;
   background: var(--play-surface-control);
   color: var(--play-text);
-  cursor: pointer !important;
+  cursor: pointer;
   flex-shrink: 0;
   transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
 }
@@ -172,10 +175,10 @@ body.play-streaming-active {
 
 .play-ui-icon-btn:disabled {
   opacity: 0.42;
-  cursor: not-allowed !important;
+  cursor: not-allowed;
 }
 
-/* Shared pill/chip control used across drawers */
+/* Shared pill/chip control used across drawers & popovers */
 .play-ui-chip {
   display: inline-flex;
   align-items: center;
@@ -188,8 +191,17 @@ body.play-streaming-active {
   color: var(--play-text);
   font-size: 11px;
   line-height: 1.25;
-  cursor: pointer !important;
+  cursor: pointer;
   transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+
+.play-ui-chip-compact {
+  padding: 3px 7px;
+  font-size: 10.5px;
+}
+
+.play-ui-chip-full {
+  width: 100%;
 }
 
 @media (hover: hover) {
@@ -218,7 +230,36 @@ body.play-streaming-active {
 
 .play-ui-chip:disabled {
   opacity: 0.5;
-  cursor: not-allowed !important;
+  cursor: not-allowed;
+}
+
+/* Shared compact dark input for drawers & popovers */
+.play-ui-input {
+  padding: 4px 7px;
+  border-radius: var(--play-radius-sm);
+  border: 1px solid var(--play-border-strong);
+  background: var(--play-surface-input);
+  color: var(--play-text);
+  font-size: 11px;
+  outline: none;
+}
+
+.play-ui-input:focus {
+  border-color: var(--play-border-accent-strong);
+}
+
+/* Shared loading spinner animation */
+.play-ui-spin {
+  animation: play-ui-spin 0.9s linear infinite;
+}
+
+@keyframes play-ui-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
 }
 
 /* Subtle dark scrollbar shared across drawers and floating panels */

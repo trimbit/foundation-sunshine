@@ -3,22 +3,24 @@
     <aside
       v-if="open"
       ref="rootRef"
+      data-play-ui-surface="drawer"
       v-bind="$attrs"
       class="play-shell-drawer"
       :class="[
         `play-shell-drawer-${size}`,
+        `play-shell-drawer-side-${preferredSide === 'left' ? 'left' : 'right'}`,
         {
           'play-shell-drawer-pre': !streaming,
-          'play-shell-drawer-sheet-dragging': sheetDragging,
+          'play-shell-drawer-sheet-dragging': sheetDragging || floatingDragging,
         },
         drawerClass,
       ]"
-      :style="sheetTransformStyle"
+      :style="drawerPositionStyle"
       role="dialog"
       tabindex="-1"
       :aria-label="title || undefined"
       @mousedown="onMouseDown"
-      @keydown="onKeyDown"
+      @keydown.stop
       @keyup.stop
     >
       <div
@@ -76,6 +78,7 @@
 <script setup>
 import { computed, onBeforeUnmount, ref, watch } from 'vue';
 import { X } from 'lucide-vue-next';
+import { useEscapeKey } from './use_escape_stack.js';
 
 defineOptions({
   inheritAttrs: false,
@@ -98,6 +101,11 @@ const props = defineProps({
     type: String,
     default: 'md',
     validator: (v) => ['sm', 'md', 'lg'].includes(v),
+  },
+  preferredSide: {
+    type: String,
+    default: 'right',
+    validator: (v) => ['left', 'right'].includes(v),
   },
   closeTitle: {
     type: String,
@@ -123,12 +131,74 @@ const sheetDragging = ref(false);
 const sheetDragY = ref(0);
 let sheetDragSession = null;
 
-const sheetTransformStyle = computed(() => {
-  if (!sheetDragging.value && sheetDragY.value <= 0) return null;
-  return {
-    transform: `translateY(${Math.max(0, Math.round(sheetDragY.value))}px)`,
-  };
+const floatingDragging = ref(false);
+const floatingPos = ref(null); // { x, y } in px once user drags the window
+let floatingDragSession = null;
+
+const drawerPositionStyle = computed(() => {
+  if (sheetDragging.value || sheetDragY.value > 0) {
+    return {
+      transform: `translateY(${Math.max(0, Math.round(sheetDragY.value))}px)`,
+    };
+  }
+  if (floatingPos.value) {
+    return {
+      left: `${floatingPos.value.x}px`,
+      top: `${floatingPos.value.y}px`,
+      right: 'auto',
+      bottom: 'auto',
+    };
+  }
+  return null;
 });
+
+function detachFloatingDragListeners() {
+  window.removeEventListener('pointermove', onFloatingPointerMove);
+  window.removeEventListener('pointerup', onFloatingPointerUp);
+  window.removeEventListener('pointercancel', onFloatingPointerUp);
+}
+
+function startFloatingDrag(e) {
+  if (floatingDragSession || !rootRef.value) return;
+  if (e.pointerType === 'mouse' && e.button !== 0) return;
+  const rect = rootRef.value.getBoundingClientRect();
+  e.preventDefault();
+  floatingDragSession = {
+    pointerId: e.pointerId,
+    startX: e.clientX,
+    startY: e.clientY,
+    origX: rect.left,
+    origY: rect.top,
+    width: rect.width,
+    height: rect.height,
+    moved: false,
+  };
+  window.addEventListener('pointermove', onFloatingPointerMove);
+  window.addEventListener('pointerup', onFloatingPointerUp);
+  window.addEventListener('pointercancel', onFloatingPointerUp);
+}
+
+function onFloatingPointerMove(e) {
+  if (!floatingDragSession || floatingDragSession.pointerId !== e.pointerId) return;
+  const dx = e.clientX - floatingDragSession.startX;
+  const dy = e.clientY - floatingDragSession.startY;
+  if (!floatingDragSession.moved && Math.hypot(dx, dy) < 4) return;
+  floatingDragSession.moved = true;
+  floatingDragging.value = true;
+  const maxX = Math.max(8, window.innerWidth - floatingDragSession.width - 8);
+  const maxY = Math.max(8, window.innerHeight - Math.min(floatingDragSession.height, window.innerHeight - 16) - 8);
+  floatingPos.value = {
+    x: Math.round(Math.min(maxX, Math.max(8, floatingDragSession.origX + dx))),
+    y: Math.round(Math.min(maxY, Math.max(8, floatingDragSession.origY + dy))),
+  };
+}
+
+function onFloatingPointerUp(e) {
+  if (!floatingDragSession || floatingDragSession.pointerId !== e.pointerId) return;
+  floatingDragSession = null;
+  floatingDragging.value = false;
+  detachFloatingDragListeners();
+}
 
 function isPortraitBottomSheet() {
   if (typeof window === 'undefined' || !window.matchMedia) return false;
@@ -165,12 +235,15 @@ function onSheetHandlePointerDown(e) {
 }
 
 function onHeaderPointerDown(e) {
-  if (!isPortraitBottomSheet()) return;
   if (e.target instanceof Element && e.target.closest('button, input, select, textarea, a')) {
     return;
   }
   e.stopPropagation();
-  startSheetDrag(e);
+  if (isPortraitBottomSheet()) {
+    startSheetDrag(e);
+    return;
+  }
+  startFloatingDrag(e);
 }
 
 function onSheetPointerMove(e) {
@@ -205,45 +278,43 @@ function onMouseDown(e) {
   }
 }
 
-function onKeyDown(e) {
-  e.stopPropagation();
-  if (e.key === 'Escape' && !e.isComposing) {
-    e.preventDefault();
+useEscapeKey(
+  () => props.open,
+  () => {
     emit('close');
   }
-}
-
-function onWindowKeyDown(e) {
-  if (!props.open || e.key !== 'Escape' || e.isComposing) return;
-  e.preventDefault();
-  e.stopImmediatePropagation();
-  emit('close');
-}
-
-function detachEscapeListener() {
-  window.removeEventListener('keydown', onWindowKeyDown, { capture: true });
-}
+);
 
 watch(
   () => props.open,
   (isOpen) => {
-    if (isOpen) {
-      window.addEventListener('keydown', onWindowKeyDown, { capture: true });
-    } else {
-      detachEscapeListener();
+    if (!isOpen) {
       detachSheetDragListeners();
+      detachFloatingDragListeners();
       sheetDragSession = null;
       sheetDragging.value = false;
       sheetDragY.value = 0;
+      floatingDragSession = null;
+      floatingDragging.value = false;
+      floatingPos.value = null;
     }
-  },
-  { immediate: true }
+  }
+);
+
+watch(
+  () => props.preferredSide,
+  () => {
+    if (!floatingDragging.value) {
+      floatingPos.value = null;
+    }
+  }
 );
 
 onBeforeUnmount(() => {
-  detachEscapeListener();
   detachSheetDragListeners();
+  detachFloatingDragListeners();
   sheetDragSession = null;
+  floatingDragSession = null;
 });
 
 function containsNode(node) {
@@ -265,22 +336,27 @@ defineExpose({
   position: fixed;
   top: max(56px, calc(env(safe-area-inset-top) + 48px));
   right: max(12px, env(safe-area-inset-right));
-  bottom: max(12px, env(safe-area-inset-bottom));
+  bottom: auto;
+  max-height: min(74vh, calc(100dvh - 76px));
   width: var(--play-drawer-width-md);
   z-index: var(--play-z-drawer);
   pointer-events: auto;
+  contain: layout style;
   display: flex;
   flex-direction: column;
   border-radius: var(--play-radius-drawer);
-  background: var(--play-surface-drawer);
-  backdrop-filter: var(--play-blur-drawer);
-  -webkit-backdrop-filter: var(--play-blur-drawer);
+  background: rgba(16, 19, 27, 0.94);
   border: 1px solid var(--play-border-strong);
   color: var(--play-text);
   box-shadow: var(--play-shadow-drawer);
-  cursor: default !important;
+  cursor: default;
   overflow: hidden;
   user-select: none;
+}
+
+.play-shell-drawer-side-left {
+  left: max(12px, env(safe-area-inset-left));
+  right: auto;
 }
 
 .play-shell-drawer-sm {
@@ -310,7 +386,7 @@ defineExpose({
   padding: 9px 0 4px;
   flex-shrink: 0;
   touch-action: none;
-  cursor: grab !important;
+  cursor: grab;
 }
 
 .play-shell-drawer-sheet-pill {
@@ -325,9 +401,15 @@ defineExpose({
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 10px 12px;
+  padding: 9px 12px;
   border-bottom: 1px solid var(--play-border);
   flex-shrink: 0;
+  cursor: grab;
+  touch-action: none;
+}
+
+.play-shell-drawer-sheet-dragging .play-shell-drawer-header {
+  cursor: grabbing;
 }
 
 .play-shell-drawer-subheader {

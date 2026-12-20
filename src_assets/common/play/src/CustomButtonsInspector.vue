@@ -1,24 +1,10 @@
 <template>
-  <!-- Detailed 3-Tab Button Property Inspector (centered by default, freely draggable) -->
-  <div
-    v-if="open && button"
-    :ref="(el) => onPanelEl && onPanelEl('inspector', el)"
-    class="cb-inspector"
-    :class="{ 'cb-panel-dragging': dragging }"
-    :style="panelStyle"
-    @pointerdown.stop
-    @click.stop
-  >
-    <div
-      class="cb-ins-header cb-drag-header"
-      :title="$t('play.custom_drag_panel_hint')"
-      @pointerdown="emit('panel-pointerdown', 'inspector', $event)"
-      @dblclick.stop="emit('reset-panel-position', 'inspector')"
-    >
+  <!-- Docked 3-Tab Button Property Inspector -->
+  <div v-if="button" class="cb-inspector-docked">
+    <div class="cb-ins-subbar">
       <div class="cb-ins-title">
-        <GripVertical :size="13" class="cb-drag-icon" />
-        <span>{{ $t('play.custom_btn_settings') }}</span>
-        <span class="cb-ins-coords">{{ Math.round(button.xPct) }}%, {{ Math.round(button.yPct) }}%</span>
+        <span>{{ button.label || $t('play.custom_btn_settings') }}</span>
+        <span class="cb-ins-coords">{{ Math.round(resolvedGeom.xPct) }}%, {{ Math.round(resolvedGeom.yPct) }}%</span>
       </div>
       <div class="cb-ins-header-actions">
         <button
@@ -41,9 +27,6 @@
           :title="$t('play.custom_delete_btn')"
         >
           <Trash2 :size="13" />
-        </button>
-        <button type="button" class="cb-tbtn" @click="emit('close')">
-          <X :size="13" />
         </button>
       </div>
     </div>
@@ -410,12 +393,50 @@
         </div>
 
         <div class="cb-ins-row">
-          <span class="cb-ins-label">{{ $t('play.custom_width') }}: <strong>{{ button.width }}</strong></span>
-          <input type="range" class="cb-range" min="32" max="160" step="2" v-model.number="button.width" />
+          <span class="cb-ins-label">{{ $t('play.custom_orient_size_mode') }}</span>
+          <div class="cb-seg">
+            <button
+              type="button"
+              class="cb-seg-btn"
+              :class="{ active: !button.syncOrientationSize }"
+              @click="emit('set-sync-orientation-size', false)"
+            >
+              {{ $t('play.custom_orient_size_independent') }}
+            </button>
+            <button
+              type="button"
+              class="cb-seg-btn"
+              :class="{ active: Boolean(button.syncOrientationSize) }"
+              @click="emit('set-sync-orientation-size', true)"
+            >
+              {{ $t('play.custom_orient_size_sync') }}
+            </button>
+          </div>
+        </div>
+
+        <div class="cb-ins-row">
+          <span class="cb-ins-label">{{ $t('play.custom_width') }}: <strong>{{ resolvedGeom.width }}</strong></span>
+          <input
+            type="range"
+            class="cb-range"
+            :min="BUTTON_SIZE_BOUNDS.minW"
+            :max="BUTTON_SIZE_BOUNDS.maxW"
+            step="2"
+            :value="resolvedGeom.width"
+            @input="onGeomNumberInput('width', $event)"
+          />
         </div>
         <div class="cb-ins-row">
-          <span class="cb-ins-label">{{ $t('play.custom_height') }}: <strong>{{ button.height }}</strong></span>
-          <input type="range" class="cb-range" min="28" max="110" step="2" v-model.number="button.height" />
+          <span class="cb-ins-label">{{ $t('play.custom_height') }}: <strong>{{ resolvedGeom.height }}</strong></span>
+          <input
+            type="range"
+            class="cb-range"
+            :min="BUTTON_SIZE_BOUNDS.minH"
+            :max="BUTTON_SIZE_BOUNDS.maxH"
+            step="2"
+            :value="resolvedGeom.height"
+            @input="onGeomNumberInput('height', $event)"
+          />
         </div>
         <div class="cb-ins-row">
           <span class="cb-ins-label">{{ $t('play.custom_font_size') }}: <strong>{{ button.fontSize }}</strong></span>
@@ -450,8 +471,22 @@
         </div>
       </template>
 
-      <!-- TAB 3: LAYOUT (Free Move / Fixed Lock / Precision Nudge / Layer Order) -->
+      <!-- TAB 3: LAYOUT (Dock Assignment / Free Move / Fixed Lock / Precision Nudge / Layer Order) -->
       <template v-else>
+        <div class="cb-ins-row">
+          <span class="cb-ins-label">{{ $t('play.custom_placement_label') }}</span>
+          <select
+            class="cb-select"
+            :value="button.dockId || ''"
+            @change="emit('assign-dock', $event.target.value || null)"
+          >
+            <option value="">{{ $t('play.custom_placement_pinned') }}</option>
+            <option v-for="d in docks" :key="d.id" :value="d.id">
+              {{ d.label || $t('play.custom_drawer_preview') }}
+            </option>
+          </select>
+        </div>
+
         <div class="cb-ins-row">
           <span class="cb-ins-label">{{ $t('play.custom_position_mode') }}</span>
           <div class="cb-seg">
@@ -493,18 +528,20 @@
             <input
               type="number"
               class="cb-input cb-coord-num"
-              min="2"
-              max="98"
+              :min="BUTTON_POS_BOUNDS.minX"
+              :max="BUTTON_POS_BOUNDS.maxX"
               step="0.5"
-              v-model.number="button.xPct"
+              :value="resolvedGeom.xPct"
+              @input="onGeomNumberInput('xPct', $event)"
             />
             <input
               type="number"
               class="cb-input cb-coord-num"
-              min="6"
-              max="96"
+              :min="BUTTON_POS_BOUNDS.minY"
+              :max="BUTTON_POS_BOUNDS.maxY"
               step="0.5"
-              v-model.number="button.yPct"
+              :value="resolvedGeom.yPct"
+              @input="onGeomNumberInput('yPct', $event)"
             />
           </div>
         </div>
@@ -571,7 +608,6 @@ import { computed, ref, watch } from 'vue';
 import {
   Check,
   Copy,
-  GripVertical,
   Lock,
   Move,
   Redo2,
@@ -596,6 +632,8 @@ import {
   vkToShortLabel,
 } from './custom_buttons.js';
 import {
+  BUTTON_POS_BOUNDS,
+  BUTTON_SIZE_BOUNDS,
   computeCircleSize,
   computeQuickPlacePosition,
   supportsTriggerMode,
@@ -612,27 +650,25 @@ const ACTION_TYPES = [
 ];
 
 const props = defineProps({
-  open: { type: Boolean, default: false },
   button: { type: Object, default: null },
+  docks: { type: Array, default: () => [] },
+  geometry: { type: Object, default: null },
   hostPlatform: { type: String, default: '' },
   tab: { type: String, default: 'action' },
   globalOpacity: { type: Number, default: 0.85 },
   canUndo: { type: Boolean, default: false },
   canRedo: { type: Boolean, default: false },
   openedViaQuickRightHold: { type: Boolean, default: false },
-  dragging: { type: Boolean, default: false },
-  panelStyle: { type: Object, default: () => ({}) },
-  onPanelEl: { type: Function, default: null },
 });
 
 const emit = defineEmits([
   'update:tab',
-  'panel-pointerdown',
-  'reset-panel-position',
+  'update-geometry',
+  'set-sync-orientation-size',
+  'assign-dock',
   'toggle-lock',
   'duplicate',
   'delete',
-  'close',
   'undo',
   'redo',
   'cancel',
@@ -651,8 +687,21 @@ const keyGroups = computed(() => getKeyGroupsForPlatform(props.hostPlatform));
 const symbolQuickPicks = computed(() => getSymbolQuickPicksForPlatform(props.hostPlatform));
 const primaryModifierVk = computed(() => (isWindowsHostPlatform(props.hostPlatform) ? 0xa2 : 0x5b));
 
+const resolvedGeom = computed(() => ({
+  xPct: props.geometry?.xPct ?? props.button?.xPct ?? 50,
+  yPct: props.geometry?.yPct ?? props.button?.yPct ?? 50,
+  width: props.geometry?.width ?? props.button?.width ?? 54,
+  height: props.geometry?.height ?? props.button?.height ?? 42,
+}));
+
+function onGeomNumberInput(field, event) {
+  const num = Number(event.target.value);
+  if (!Number.isFinite(num)) return;
+  emit('update-geometry', { [field]: num });
+}
+
 watch(
-  () => [props.open, props.button?.id],
+  () => props.button?.id,
   () => {
     isRecordingKey.value = false;
   }
@@ -786,9 +835,8 @@ function setShapePreset(btn, shape) {
   btn.shape = shape;
   btn.borderRadius = null;
   if (shape === 'circle') {
-    const size = computeCircleSize(btn.width, btn.height);
-    btn.width = size;
-    btn.height = size;
+    const size = computeCircleSize(resolvedGeom.value.width, resolvedGeom.value.height);
+    emit('update-geometry', { width: size, height: size });
   }
 }
 
@@ -855,36 +903,23 @@ function setButtonLocked(btn, locked) {
 
 function quickPlace(btn, where) {
   emit('push-undo');
-  const next = computeQuickPlacePosition(btn, where);
-  btn.xPct = next.xPct;
-  btn.yPct = next.yPct;
+  const next = computeQuickPlacePosition({ ...btn, ...resolvedGeom.value }, where);
+  emit('update-geometry', { xPct: next.xPct, yPct: next.yPct });
 }
 </script>
 
 <style scoped>
-/* Inspector Panel (centered by default, translucent & movable) */
-.cb-inspector {
-  position: fixed;
-  top: 50%;
-  left: 50%;
-  transform: translate(-50%, -50%);
-  width: min(336px, calc(100vw - 20px));
-  max-height: min(560px, calc(100vh - 120px));
+.cb-inspector-docked {
   display: flex;
   flex-direction: column;
-  border-radius: var(--play-radius-panel);
-  background: var(--play-surface-panel);
-  border: 1px solid var(--play-border-strong);
-  backdrop-filter: var(--play-blur-panel);
-  -webkit-backdrop-filter: var(--play-blur-panel);
-  box-shadow: var(--play-shadow-panel);
-  color: var(--play-text);
-  z-index: var(--play-z-floating);
-  pointer-events: auto;
-  touch-action: manipulation;
-  cursor: default !important;
-  overflow: hidden;
-  transition: opacity 140ms ease, border-color 140ms ease;
+  gap: 8px;
+}
+
+.cb-ins-subbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
 }
 
 .cb-ins-coords {
@@ -897,7 +932,9 @@ function quickPlace(btn, where) {
 .cb-ins-tabs {
   display: grid;
   grid-template-columns: repeat(3, 1fr);
-  border-bottom: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 8px;
+  overflow: hidden;
+  border: 1px solid rgba(255, 255, 255, 0.1);
   background: rgba(2, 6, 23, 0.22);
 }
 
@@ -907,8 +944,8 @@ function quickPlace(btn, where) {
   color: #94a3b8;
   font-size: 11px;
   font-weight: 600;
-  padding: 7px 4px;
-  cursor: pointer !important;
+  padding: 6px 4px;
+  cursor: pointer;
   border-bottom: 2px solid transparent;
 }
 
@@ -919,9 +956,6 @@ function quickPlace(btn, where) {
 }
 
 .cb-ins-body {
-  padding: 10px;
-  overflow-y: auto;
-  touch-action: pan-y;
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -933,9 +967,8 @@ function quickPlace(btn, where) {
   align-items: center;
   justify-content: space-between;
   gap: 6px;
-  padding: 8px 10px;
+  padding-top: 8px;
   border-top: 1px solid rgba(255, 255, 255, 0.1);
-  background: rgba(2, 6, 23, 0.22);
 }
 
 .cb-ins-footer-group {
@@ -947,7 +980,7 @@ function quickPlace(btn, where) {
 .cb-recorder-input {
   text-align: center;
   font-weight: 600;
-  cursor: pointer !important;
+  cursor: pointer;
 }
 
 .cb-recorder-input.recording {
@@ -972,7 +1005,7 @@ function quickPlace(btn, where) {
   background: var(--play-surface-control);
   color: var(--play-text);
   font-size: 11px;
-  cursor: pointer !important;
+  cursor: pointer;
 }
 
 .cb-sym-btn:hover {
@@ -1022,7 +1055,7 @@ function quickPlace(btn, where) {
   background: rgba(255, 255, 255, 0.05);
   color: #cbd5e1;
   font-size: 10px;
-  cursor: pointer !important;
+  cursor: pointer;
 }
 
 .cb-mini-mod.active {
@@ -1033,26 +1066,26 @@ function quickPlace(btn, where) {
 .cb-macro-key {
   flex: 1;
   min-width: 0;
-  height: 23px !important;
-  padding: 0 4px !important;
+  height: 23px;
+  padding: 0 4px;
 }
 
 .cb-macro-num {
-  width: 72px !important;
-  height: 23px !important;
+  width: 72px;
+  height: 23px;
 }
 
 .cb-macro-grow {
   flex: 1;
   min-width: 0;
-  height: 23px !important;
+  height: 23px;
 }
 
 .cb-macro-del {
-  width: 22px !important;
-  min-width: 22px !important;
-  height: 22px !important;
-  padding: 0 !important;
+  width: 22px;
+  min-width: 22px;
+  height: 22px;
+  padding: 0;
 }
 
 /* Nudge & Coords */
@@ -1062,7 +1095,7 @@ function quickPlace(btn, where) {
 }
 
 .cb-coord-num {
-  width: 68px !important;
+  width: 68px;
   text-align: right;
 }
 
@@ -1077,7 +1110,7 @@ function quickPlace(btn, where) {
   height: 20px;
   border-radius: 50%;
   border: 2px solid rgba(255, 255, 255, 0.25);
-  cursor: pointer !important;
+  cursor: pointer;
 }
 
 .cb-tone-dot.active {
@@ -1092,17 +1125,10 @@ function quickPlace(btn, where) {
 .cb-dot-amber { background: #d97706; }
 .cb-dot-red { background: #dc2626; }
 
-@media (max-width: 768px) {
-  .cb-inspector {
-    width: min(336px, calc(100vw - 20px));
-    max-height: min(62vh, calc(100vh - 110px));
-  }
-}
-
 @media (max-width: 768px), (pointer: coarse) {
   .cb-macro-num,
   .cb-macro-grow {
-    height: 36px !important;
+    height: 36px;
   }
 }
 </style>

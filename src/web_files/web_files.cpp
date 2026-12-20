@@ -424,12 +424,68 @@ namespace web_files {
       return id;
     }
 
+#ifdef _WIN32
     std::int64_t
     file_time_to_epoch_ms(fs::file_time_type ftime) {
       const auto approx_sys = std::chrono::time_point_cast<std::chrono::milliseconds>(
         ftime - fs::file_time_type::clock::now() + std::chrono::system_clock::now()
       );
       return static_cast<std::int64_t>(approx_sys.time_since_epoch().count());
+    }
+#else
+    std::int64_t
+    stat_mtime_to_epoch_ms(const struct stat &st) {
+  #ifdef __APPLE__
+      return static_cast<std::int64_t>(st.st_mtimespec.tv_sec) * 1000LL +
+             static_cast<std::int64_t>(st.st_mtimespec.tv_nsec) / 1000000LL;
+  #else
+      return static_cast<std::int64_t>(st.st_mtim.tv_sec) * 1000LL +
+             static_cast<std::int64_t>(st.st_mtim.tv_nsec) / 1000000LL;
+  #endif
+    }
+#endif
+
+    std::vector<fs::path>
+    canonicalize_blocked_paths(
+      const fs::path &root_dir,
+      const fs::path &appdata,
+      const std::vector<fs::path> &raw_paths
+    ) {
+      std::vector<fs::path> canonical_paths;
+      canonical_paths.reserve(raw_paths.size());
+      for (const auto &raw_entry : raw_paths) {
+        if (raw_entry.empty()) {
+          continue;
+        }
+        fs::path candidate = raw_entry;
+        if (candidate.is_relative()) {
+          if (appdata.empty()) {
+            continue;
+          }
+          candidate = appdata / candidate;
+        }
+        std::error_code ec;
+        const auto canon = fs::weakly_canonical(candidate, ec);
+        if (ec || canon.empty() || is_same_component(canon, fs::path {}) || canon == root_dir ||
+            !is_same_or_descendant_path(root_dir, canon)) {
+          continue;
+        }
+        canonical_paths.push_back(canon);
+      }
+      return canonical_paths;
+    }
+
+    bool
+    matches_any_blocked_path(
+      const fs::path &canonical_target,
+      const std::vector<fs::path> &blocked_canonical_paths
+    ) {
+      for (const auto &canon : blocked_canonical_paths) {
+        if (is_same_or_descendant_path(canon, canonical_target)) {
+          return true;
+        }
+      }
+      return false;
     }
 
     api_result_t
@@ -900,11 +956,6 @@ namespace web_files {
   }
 
   bool
-  transfer_service_t::is_within_root(const fs::path &canonical_target) const {
-    return is_same_or_descendant_path(root_dir(), canonical_target);
-  }
-
-  bool
   transfer_service_t::is_blocked_relative_path(const fs::path &rel_path) const {
     const auto segments = split_lowercase_segments(rel_path);
     if (segments.empty()) {
@@ -995,27 +1046,8 @@ namespace web_files {
       );
     }
 
-    for (const auto &raw_entry : dynamic_paths) {
-      if (raw_entry.empty()) {
-        continue;
-      }
-      fs::path candidate = raw_entry;
-      if (candidate.is_relative()) {
-        if (appdata.empty()) {
-          continue;
-        }
-        candidate = appdata / candidate;
-      }
-      std::error_code ec;
-      const auto canon = fs::weakly_canonical(candidate, ec);
-      if (ec || canon.empty() || is_same_component(canon, fs::path {}) || canon == root_dir || !is_same_or_descendant_path(root_dir, canon)) {
-        continue;
-      }
-      if (is_same_or_descendant_path(canon, canonical_target)) {
-        return true;
-      }
-    }
-    return false;
+    const auto canonical_blocked = canonicalize_blocked_paths(root_dir, appdata, dynamic_paths);
+    return matches_any_blocked_path(canonical_target, canonical_blocked);
   }
 
   bool
@@ -1055,17 +1087,32 @@ namespace web_files {
       }
     }
 
-    const auto lex_rel = relative_within_root(root_dir, candidate);
-    if (!lex_rel) {
-      res.http_status = 403;
-      res.error = "Access outside allowed root is forbidden";
-      return res;
-    }
-    if (has_invalid_dir_segment(*lex_rel)) {
-      res.http_status = 400;
-      res.error = "Invalid or reserved directory path segment is not allowed";
-      return res;
-    }
+    // Shared validator reused for both pre-create (weakly_canonical) and post-create (canonical) passes.
+    auto validate_dir = [&](const fs::path &target, fs::path &rel_out) -> bool {
+      if (!is_same_or_descendant_path(root_dir, target)) {
+        res.http_status = 403;
+        res.error = "Access outside allowed root is forbidden";
+        return false;
+      }
+      const auto rel_opt = relative_within_root(root_dir, target);
+      if (!rel_opt) {
+        res.http_status = 403;
+        res.error = "Access outside allowed root is forbidden";
+        return false;
+      }
+      if (has_invalid_dir_segment(*rel_opt)) {
+        res.http_status = 400;
+        res.error = "Invalid or reserved directory path segment is not allowed";
+        return false;
+      }
+      if (is_write_blocked_path(target, *rel_opt)) {
+        res.http_status = 403;
+        res.error = "Access to sensitive directory is forbidden";
+        return false;
+      }
+      rel_out = *rel_opt;
+      return true;
+    };
 
     // Walk up to the nearest existing ancestor to catch broken symlinks before weakly_canonical.
     std::error_code ec;
@@ -1096,6 +1143,7 @@ namespace web_files {
       return res;
     }
 
+    // Step 1 (pre-create): validate weakly_canonical target before touching the filesystem.
     ec.clear();
     const auto weak_canon = fs::weakly_canonical(candidate, ec);
     if (ec || weak_canon.empty()) {
@@ -1103,27 +1151,8 @@ namespace web_files {
       res.error = "Unable to resolve directory path";
       return res;
     }
-
-    if (!is_same_or_descendant_path(root_dir, weak_canon)) {
-      res.http_status = 403;
-      res.error = "Access outside allowed root is forbidden";
-      return res;
-    }
-
-    const auto rel_before = relative_within_root(root_dir, weak_canon);
-    if (!rel_before) {
-      res.http_status = 403;
-      res.error = "Access outside allowed root is forbidden";
-      return res;
-    }
-    if (has_invalid_dir_segment(*rel_before)) {
-      res.http_status = 400;
-      res.error = "Invalid or reserved directory path segment is not allowed";
-      return res;
-    }
-    if (is_write_blocked_path(weak_canon, *rel_before)) {
-      res.http_status = 403;
-      res.error = "Access to sensitive directory is forbidden";
+    fs::path rel_before;
+    if (!validate_dir(weak_canon, rel_before)) {
       return res;
     }
 
@@ -1145,22 +1174,20 @@ namespace web_files {
       }
     }
 
+    // Step 2 (post-create): re-verify canonical target against TOCTOU symlink/reparse races.
     ec.clear();
     const auto canonical = fs::canonical(weak_canon, ec);
-    if (ec || !is_same_or_descendant_path(root_dir, canonical) || has_reparse_point_component(root_dir, canonical)) {
+    if (ec || has_reparse_point_component(root_dir, canonical)) {
       res.http_status = 403;
       res.error = "Access outside allowed root is forbidden";
       return res;
     }
-
-    const auto rel_opt = relative_within_root(root_dir, canonical);
-    if (!rel_opt || has_invalid_dir_segment(*rel_opt) || is_write_blocked_path(canonical, *rel_opt)) {
-      res.http_status = 403;
-      res.error = "Access to sensitive directory is forbidden";
+    fs::path rel_final;
+    if (!validate_dir(canonical, rel_final)) {
       return res;
     }
 
-    const std::string rel_generic = rel_opt->empty() ? std::string {} : generic_utf8_from_path(*rel_opt);
+    const std::string rel_generic = rel_final.empty() ? std::string {} : generic_utf8_from_path(rel_final);
     if (has_control_chars(rel_generic) || rel_generic.find('#') != std::string_view::npos) {
       res.http_status = 400;
       res.error = "Invalid directory path characters";
@@ -1170,7 +1197,7 @@ namespace web_files {
     res.ok = true;
     res.http_status = 200;
     res.full_path = canonical;
-    res.rel_path = *rel_opt;
+    res.rel_path = std::move(rel_final);
     return res;
   }
 
@@ -1226,47 +1253,25 @@ namespace web_files {
 
   api_result_t
   transfer_service_t::set_default_dir(std::string_view raw_dir) {
+    auto result = prepare_default_dir(raw_dir);
+    if (result.http_status == 200) {
+      restore_configured_default_dir(result.body.at("configValue").get_ref<const std::string &>());
+    }
+    return result;
+  }
+
+  api_result_t
+  transfer_service_t::prepare_default_dir(std::string_view raw_dir) const {
     if (has_control_chars(raw_dir) || raw_dir.find('#') != std::string_view::npos) {
       return make_error(400, "Invalid path");
     }
-    const std::string trimmed = trim_ascii(raw_dir);
-    if (trimmed.empty()) {
-      const auto builtin = resolve_or_create_dir("");
-      if (!builtin.ok) {
-        return make_error(builtin.http_status, builtin.error);
-      }
-      {
-        std::lock_guard<std::mutex> lock(config_mutex_);
-        custom_default_dir_.clear();
-      }
-      return api_result_t {
-        200,
-        nlohmann::json {
-          { "status", true },
-          { "defaultUploadDir", utf8_from_path(builtin.full_path) },
-          { "defaultUploadRelPath", generic_utf8_from_path(builtin.rel_path) },
-          { "configValue", "" },
-          { "isCustomDefaultDir", false },
-        },
-      };
-    }
-
-    const auto resolved = resolve_or_create_dir(trimmed);
+    const auto resolved = resolve_or_create_dir(trim_ascii(raw_dir));
     if (!resolved.ok) {
       return make_error(resolved.http_status, resolved.error);
     }
-
-    const std::string rel_str = generic_utf8_from_path(resolved.rel_path);
-    bool is_builtin = false;
-    std::string config_val;
-    {
-      std::lock_guard<std::mutex> lock(config_mutex_);
-      is_builtin = (rel_str == default_subdir_);
-      config_val = is_builtin ?
-                     std::string {} :
-                     (rel_str.empty() ? std::string("~") : ("~/" + rel_str));
-      custom_default_dir_ = config_val;
-    }
+    const auto rel_str = generic_utf8_from_path(resolved.rel_path);
+    const bool is_builtin = rel_str == snapshot_root_config().default_subdir;
+    const std::string config_val = is_builtin ? "" : (rel_str.empty() ? "~" : "~/" + rel_str);
 
     return api_result_t {
       200,
@@ -1395,6 +1400,31 @@ namespace web_files {
       return make_error(403, "Permission denied reading directory");
     }
 
+    // Snapshot and canonicalize dynamic blocked paths ONCE for the entire directory listing
+    // instead of repeating provider calls and weakly_canonical() syscalls on every entry.
+    std::vector<fs::path> blocked_dynamic;
+    {
+      const fs::path appdata = platf::appdata();
+      std::vector<fs::path> raw_dynamic_paths;
+      extra_blocked_paths_provider_t provider;
+      {
+        std::lock_guard<std::mutex> lock(config_mutex_);
+        raw_dynamic_paths.reserve(1 + extra_blocked_paths_.size());
+        raw_dynamic_paths.push_back(appdata);
+        raw_dynamic_paths.insert(raw_dynamic_paths.end(), extra_blocked_paths_.begin(), extra_blocked_paths_.end());
+        provider = extra_blocked_paths_provider_;
+      }
+      if (provider) {
+        auto provided = provider();
+        raw_dynamic_paths.insert(
+          raw_dynamic_paths.end(),
+          std::make_move_iterator(provided.begin()),
+          std::make_move_iterator(provided.end())
+        );
+      }
+      blocked_dynamic = canonicalize_blocked_paths(root_dir, appdata, raw_dynamic_paths);
+    }
+
     bool truncated = false;
     for (; it != fs::directory_iterator(); it.increment(ec)) {
       if (ec) {
@@ -1403,38 +1433,75 @@ namespace web_files {
       }
       const auto &dir_entry = *it;
       const auto entry_path = dir_entry.path();
-      const auto name = utf8_from_path(entry_path.filename());
+      const auto filename_part = entry_path.filename();
+      const auto name = utf8_from_path(filename_part);
       if (name.empty() || !is_valid_utf8(name) || is_temp_part_name(name)) {
         continue;
       }
       if (!include_hidden && name.front() == '.') {
         continue;
       }
-      if (has_reparse_point_component(root_dir, entry_path)) {
-        continue;
-      }
 
-      std::error_code stat_ec;
-      const auto canonical_entry = fs::canonical(entry_path, stat_ec);
-      if (stat_ec || !is_same_or_descendant_path(root_dir, canonical_entry)) {
+      fs::path canonical_entry;
+      bool is_dir = false;
+      bool is_reg = false;
+      std::uint64_t size = 0;
+      std::int64_t mtime_ms = 0;
+
+#ifdef _WIN32
+      // resolved.full_path was already checked for reparse points; check only the leaf entry here.
+      const DWORD attrs = GetFileAttributesW(entry_path.c_str());
+      if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
         continue;
       }
+      canonical_entry = resolved.full_path / filename_part;
+      is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+      std::error_code stat_ec;
+      if (!is_dir) {
+        const auto st = dir_entry.symlink_status(stat_ec);
+        if (stat_ec || !fs::is_regular_file(st)) {
+          continue;
+        }
+        is_reg = true;
+      }
+#else
+      struct stat st {};
+      if (::lstat(entry_path.c_str(), &st) != 0) {
+        continue;
+      }
+      if (S_ISLNK(st.st_mode)) {
+        std::error_code stat_ec;
+        canonical_entry = fs::canonical(entry_path, stat_ec);
+        if (stat_ec || !is_same_or_descendant_path(root_dir, canonical_entry)) {
+          continue;
+        }
+        if (::stat(canonical_entry.c_str(), &st) != 0) {
+          continue;
+        }
+      }
+      else {
+        // Parent resolved.full_path is already canonical and within root_dir.
+        canonical_entry = resolved.full_path / filename_part;
+      }
+      is_dir = S_ISDIR(st.st_mode);
+      is_reg = S_ISREG(st.st_mode);
+      if (!is_dir && !is_reg) {
+        continue;
+      }
+      if (is_reg && st.st_size > 0) {
+        size = static_cast<std::uint64_t>(st.st_size);
+      }
+      mtime_ms = stat_mtime_to_epoch_ms(st);
+#endif
+
       const auto canonical_entry_str = utf8_from_path(canonical_entry);
       if (!is_valid_utf8(canonical_entry_str)) {
         continue;
       }
-      const auto rel_entry = fs::relative(canonical_entry, root_dir, stat_ec);
-      if (stat_ec || has_reserved_segment(rel_entry) || is_blocked_path(canonical_entry, rel_entry)) {
-        continue;
-      }
-
-      const auto status = fs::status(canonical_entry, stat_ec);
-      if (stat_ec) {
-        continue;
-      }
-      const bool is_dir = fs::is_directory(status);
-      const bool is_reg = fs::is_regular_file(status);
-      if (!is_dir && !is_reg) {
+      const auto rel_entry = relative_within_root(root_dir, canonical_entry);
+      if (!rel_entry || has_reserved_segment(*rel_entry) ||
+          is_blocked_relative_path(*rel_entry) ||
+          matches_any_blocked_path(canonical_entry, blocked_dynamic)) {
         continue;
       }
 
@@ -1443,20 +1510,19 @@ namespace web_files {
         break;
       }
 
-      std::uint64_t size = 0;
+#ifdef _WIN32
       if (is_reg) {
-        size = fs::file_size(canonical_entry, stat_ec);
+        size = dir_entry.file_size(stat_ec);
         if (stat_ec) {
           size = 0;
           stat_ec.clear();
         }
       }
-
-      std::int64_t mtime_ms = 0;
-      const auto ftime = fs::last_write_time(canonical_entry, stat_ec);
+      const auto ftime = dir_entry.last_write_time(stat_ec);
       if (!stat_ec) {
         mtime_ms = file_time_to_epoch_ms(ftime);
       }
+#endif
 
       items.push_back(entry_item_t {
         name,
@@ -1753,8 +1819,8 @@ namespace web_files {
         info.error = "Access outside allowed root is forbidden";
         return info;
       }
-      const auto actual_rel = fs::relative(actual_path, root_dir, path_ec);
-      if (path_ec || is_blocked_path(actual_path, actual_rel)) {
+      const auto actual_rel = relative_within_root(root_dir, actual_path);
+      if (!actual_rel || has_reserved_segment(*actual_rel) || is_blocked_path(actual_path, *actual_rel)) {
         ::close(raw_fd);
         info.http_status = 403;
         info.error = "Access to sensitive directory is forbidden";
@@ -1901,7 +1967,10 @@ namespace web_files {
   }
 
   std::size_t
-  transfer_service_t::prune_expired_locked(std::chrono::steady_clock::time_point now) {
+  transfer_service_t::prune_expired_locked(
+    std::chrono::steady_clock::time_point now,
+    std::vector<fs::path> &temps_to_remove
+  ) {
     std::size_t removed = 0;
     for (auto it = sessions_.begin(); it != sessions_.end();) {
       auto session = it->second;
@@ -1917,7 +1986,9 @@ namespace web_files {
         }
       }
       if (expired) {
-        remove_temp_file(temp_to_remove);
+        if (!temp_to_remove.empty()) {
+          temps_to_remove.push_back(std::move(temp_to_remove));
+        }
         it = sessions_.erase(it);
         ++removed;
       }
@@ -1930,8 +2001,16 @@ namespace web_files {
 
   std::size_t
   transfer_service_t::prune_expired() {
-    std::lock_guard<std::mutex> lock(sessions_mutex_);
-    return prune_expired_locked(std::chrono::steady_clock::now());
+    std::vector<fs::path> temps_to_remove;
+    std::size_t removed = 0;
+    {
+      std::lock_guard<std::mutex> lock(sessions_mutex_);
+      removed = prune_expired_locked(std::chrono::steady_clock::now(), temps_to_remove);
+    }
+    for (const auto &temp : temps_to_remove) {
+      remove_temp_file(temp);
+    }
+    return removed;
   }
 
   std::size_t
@@ -2059,10 +2138,17 @@ namespace web_files {
     }
 
     const auto now = std::chrono::steady_clock::now();
-    std::lock_guard<std::mutex> lock(sessions_mutex_);
-    prune_expired_locked(now);
-
-    if (sessions_.size() >= MAX_ACTIVE_UPLOADS) {
+    std::vector<fs::path> expired_temps;
+    bool capacity_full = false;
+    {
+      std::lock_guard<std::mutex> lock(sessions_mutex_);
+      prune_expired_locked(now, expired_temps);
+      capacity_full = (sessions_.size() >= MAX_ACTIVE_UPLOADS);
+    }
+    for (const auto &temp : expired_temps) {
+      remove_temp_file(temp);
+    }
+    if (capacity_full) {
       return make_error(429, "Too many concurrent uploads");
     }
 
@@ -2102,7 +2188,19 @@ namespace web_files {
 #endif
 
     const std::string upload_id = session->id;
-    sessions_.emplace(upload_id, std::move(session));
+    bool inserted = false;
+    {
+      std::lock_guard<std::mutex> lock(sessions_mutex_);
+      if (sessions_.size() < MAX_ACTIVE_UPLOADS) {
+        sessions_.emplace(upload_id, session);
+        inserted = true;
+      }
+    }
+    if (!inserted) {
+      close_session_handle_locked(*session);
+      remove_temp_file(session->temp_path);
+      return make_error(429, "Too many concurrent uploads");
+    }
 
     return api_result_t {
       200,
@@ -2344,25 +2442,19 @@ namespace web_files {
     const fs::path root_dir = this->root_dir();
     std::error_code dir_ec;
     const auto canon_dir = fs::canonical(target_dir, dir_ec);
-    const auto rel_dir = dir_ec ? fs::path() : fs::relative(canon_dir, root_dir, dir_ec);
-    if (dir_ec || !fs::is_directory(canon_dir, dir_ec) || !is_same_or_descendant_path(root_dir, canon_dir) ||
-        has_reparse_point_component(root_dir, canon_dir) || has_reserved_segment(rel_dir) ||
-        is_write_blocked_path(canon_dir, rel_dir)) {
+    const auto rel_dir = dir_ec ? std::nullopt : relative_within_root(root_dir, canon_dir);
+    if (dir_ec || !rel_dir || !fs::is_directory(canon_dir, dir_ec) || !is_same_or_descendant_path(root_dir, canon_dir) ||
+        has_reparse_point_component(root_dir, canon_dir) || has_reserved_segment(*rel_dir) ||
+        is_write_blocked_path(canon_dir, *rel_dir)) {
       remove_temp_file(temp_path);
       erase_session();
       return make_error(403, "Upload destination is no longer valid");
     }
 
-    fs::path final_path;
+    // Perform atomic exclusive rename outside sessions_mutex_ (renamex_np / MoveFileExW is race-safe).
     std::error_code move_ec;
-    {
-      std::lock_guard<std::mutex> lock(sessions_mutex_);
-      final_path = move_temp_to_unique_target(temp_path, canon_dir, filename, move_ec);
-      auto it = sessions_.find(session_id);
-      if (it != sessions_.end() && it->second == session) {
-        sessions_.erase(it);
-      }
-    }
+    const fs::path final_path = move_temp_to_unique_target(temp_path, canon_dir, filename, move_ec);
+    erase_session();
 
     if (move_ec) {
       remove_temp_file(temp_path);
@@ -2391,26 +2483,36 @@ namespace web_files {
       return make_error(400, "uploadId is required");
     }
 
-    bool aborted = false;
-    fs::path temp_to_remove;
+    std::shared_ptr<upload_session_t> session;
     {
       std::lock_guard<std::mutex> lock(sessions_mutex_);
-      auto it = sessions_.find(std::string(upload_id));
-      if (it != sessions_.end()) {
-        auto session = it->second;
+      if (auto it = sessions_.find(std::string(upload_id)); it != sessions_.end()) {
+        session = it->second;
+      }
+    }
+
+    bool aborted = false;
+    fs::path temp_to_remove;
+    if (session) {
+      {
         std::lock_guard<std::mutex> slock(session->mutex);
         if (!session->finalized) {
           close_session_handle_locked(*session);
           session->finalized = true;
           temp_to_remove = session->temp_path;
-          sessions_.erase(it);
           aborted = true;
         }
       }
-    }
-
-    if (aborted) {
-      remove_temp_file(temp_to_remove);
+      if (aborted) {
+        {
+          std::lock_guard<std::mutex> lock(sessions_mutex_);
+          auto it = sessions_.find(session->id);
+          if (it != sessions_.end() && it->second == session) {
+            sessions_.erase(it);
+          }
+        }
+        remove_temp_file(temp_to_remove);
+      }
     }
 
     return api_result_t {

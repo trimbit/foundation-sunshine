@@ -16,6 +16,9 @@
 // lib includes
 #include <nlohmann/json_fwd.hpp>
 
+// local includes
+#include "webrtc_rtp.h"
+
 #if !defined(SUNSHINE_ENABLE_WEBRTC) || SUNSHINE_ENABLE_WEBRTC
 namespace rtc {
   class Description;
@@ -73,11 +76,13 @@ namespace webrtc {
   bool has_rtcp_fb(const std::vector<std::string> &fbs, std::string_view token);
   int h264_profile_rank(const std::string &lower_fmtp);
   int hevc_profile_rank(std::string_view lower_fmtp);
+  int parse_hevc_profile_id(std::string_view lower_fmtp);
+  int parse_av1_profile(std::string_view lower_fmtp);
 
   /**
-   * @brief Select an ITU-T H.265 Annex A level-id Answer fmtp for the target resolution and frame rate.
+   * @brief Select an ITU-T H.265 Annex A level-id Answer fmtp for the target resolution, frame rate, and profile-id.
    */
-  std::string select_hevc_answer_fmtp(int width, int height, int fps, std::string_view offer_fmtp = {});
+  std::string select_hevc_answer_fmtp(int width, int height, int fps, std::string_view offer_fmtp = {}, int profile_id = 1);
 
   enum class media_direction_e {
     send_only,
@@ -94,10 +99,19 @@ namespace webrtc {
     std::string av1_fmtp;
     int av1_rtx_pt = -1;
     bool av1_remb = false;
+    int av1_high_pt = -1;  ///< AV1 High profile (profile=1, supports 4:4:4)
+    std::string av1_high_fmtp;
+    int av1_high_rtx_pt = -1;
     int h265_pt = -1;
     std::string h265_fmtp;
     int h265_rtx_pt = -1;
     bool h265_remb = false;
+    int h265_main10_pt = -1;  ///< HEVC Main 10 profile (profile-id=2, 10-bit 4:2:0)
+    std::string h265_main10_fmtp;
+    int h265_main10_rtx_pt = -1;
+    int h265_rext_pt = -1;  ///< HEVC Format Range Extensions (profile-id=4, 4:4:4 8/10-bit)
+    std::string h265_rext_fmtp;
+    int h265_rext_rtx_pt = -1;
     int h264_pt = -1;
     std::string h264_fmtp;
     int h264_rtx_pt = -1;
@@ -108,6 +122,61 @@ namespace webrtc {
     std::uint8_t mid_ext_id = 0;
     std::uint8_t color_space_ext_id = 0;
   };
+
+  struct video_profile_request_t {
+    video_codec_e codec = video_codec_e::h264;
+    int bit_depth = 8;  ///< 8 or 10
+    std::string chroma = "420";  ///< "420" or "444"
+    std::string color_space = "bt709";  ///< "bt709" | "p3" | "bt2020"
+    std::string hdr_mode = "sdr";  ///< "sdr" | "pq" | "hlg"
+    bool full_range = false;
+  };
+
+  struct host_video_capabilities_t {
+    bool supports_10bit = false;
+    bool supports_yuv444 = false;
+    bool supports_10bit_yuv444 = false;
+    bool supports_hdr = true;
+  };
+
+  struct negotiated_video_profile_t {
+    int payload_type = -1;
+    int rtx_payload_type = -1;
+    std::string offer_fmtp;
+    int hevc_profile_id = 1;  ///< 1=Main, 2=Main10, 4=RExt(4:4:4)
+    int bit_depth = 8;
+    std::string chroma = "420";
+    std::string color_space = "bt709";
+    std::string hdr_mode = "sdr";
+    bool full_range = false;
+    int encoder_csc_mode = 2;  ///< video::config_t::encoderCscMode
+    int dynamic_range = 0;  ///< video::config_t::dynamicRange
+    int chroma_sampling_type = 0;  ///< video::config_t::chromaSamplingType
+    rtp_color_space_t rtp_color_space {};
+  };
+
+  /**
+   * @brief Normalize a client jitter buffer mode ("ultra" | "balanced" | "smooth").
+   */
+  std::string normalize_jitter_mode(std::string_view mode);
+
+  /**
+   * @brief Resolve RTP playout-delay (min, max) bounds in 10ms units for a jitter mode.
+   *        "ultra" uses (0, 0) to activate Chromium/WebKit zero-delay rendering; "balanced" and
+   *        "smooth" use (0, 4095) so W3C RTCRtpReceiver.jitterBufferTarget and native JitterEstimator
+   *        operate without an artificially capped ceiling.
+   */
+  std::pair<std::uint16_t, std::uint16_t> resolve_playout_delay_bounds_10ms(std::string_view mode);
+
+  /**
+   * @brief Negotiate concrete WebRTC video payload type, profile, bit depth, chroma, color space, and HDR settings
+   *        against both the browser's SDP offer and the host encoder's probed hardware capabilities.
+   */
+  negotiated_video_profile_t negotiate_video_profile(
+    const offer_video_info_t &video_info,
+    const video_profile_request_t &req,
+    const host_video_capabilities_t &host_caps
+  );
 
   struct offer_audio_info_t {
     bool present = false;

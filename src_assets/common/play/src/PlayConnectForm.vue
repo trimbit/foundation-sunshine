@@ -25,7 +25,7 @@
             @click="emit('load-config')"
             :title="$t('play.refresh_config')"
           >
-            <RefreshCw :size="15" :class="{ 'spin-icon': loadingConfig }" />
+            <RefreshCw :size="15" :class="{ 'play-ui-spin': loadingConfig }" />
           </button>
         </div>
       </div>
@@ -115,14 +115,18 @@
                 <select
                   id="play-app"
                   class="form-select"
-                  v-model.number="form.appid"
+                  :value="effectiveSelectedAppId"
+                  @change="form.appid = Number($event.target.value)"
                   :disabled="loadingConfig || connecting || apps.length === 0"
                   required
                 >
                   <option v-if="apps.length === 0" :value="0" disabled>
                     {{ loadingConfig ? $t('play.loading_apps') : $t('play.no_apps') }}
                   </option>
-                  <option v-for="app in apps" :key="app.index" :value="app.index">
+                  <option v-else-if="isSelectedAppMissing" :value="effectiveSelectedAppId" disabled>
+                    {{ $t('play.missing_app_option') }}
+                  </option>
+                  <option v-for="app in apps" :key="app.id ?? app.index" :value="app.id ?? app.index">
                     {{ app.name }}
                   </option>
                 </select>
@@ -140,7 +144,7 @@
                 <button
                   type="submit"
                   class="btn btn-primary btn-lg w-100 d-flex align-items-center justify-content-center gap-2"
-                  :disabled="connecting || disconnectingAll || loadingConfig || apps.length === 0"
+                  :disabled="connecting || disconnectingAll || loadingConfig || apps.length === 0 || isSelectedAppMissing"
                 >
                   <span v-if="connecting" class="spinner-border spinner-border-sm" role="status" aria-hidden="true"></span>
                   <Play v-else :size="18" />
@@ -195,11 +199,35 @@
               </span>
             </div>
             <div class="play-presets-actions">
+              <div v-if="savingPreset" class="input-group input-group-sm play-preset-save-inline">
+                <input
+                  ref="presetNameInputRef"
+                  type="text"
+                  class="form-control"
+                  maxlength="40"
+                  :placeholder="$t('play.preset_save_prompt')"
+                  v-model="presetNameDraft"
+                  @keydown.enter.prevent="confirmSaveScenePreset"
+                  @keydown.esc.prevent="cancelSaveScenePreset"
+                />
+                <button
+                  type="button"
+                  class="btn btn-primary"
+                  :disabled="!presetNameDraft.trim()"
+                  @click="confirmSaveScenePreset"
+                >
+                  {{ $t('play.custom_apply_btn') }}
+                </button>
+                <button type="button" class="btn btn-outline-secondary" @click="cancelSaveScenePreset">
+                  ×
+                </button>
+              </div>
               <button
+                v-else
                 type="button"
                 class="btn btn-sm btn-outline-secondary"
                 :disabled="connecting"
-                @click="onSaveScenePreset"
+                @click="startSaveScenePreset"
               >
                 + {{ $t('play.preset_save_current') }}
               </button>
@@ -316,8 +344,8 @@
                 id="play-custom-w"
                 type="number"
                 class="form-control"
-                min="640"
-                max="7680"
+                :min="RESOLUTION_MIN_WIDTH"
+                :max="RESOLUTION_MAX_WIDTH"
                 step="2"
                 v-model.number="form.customWidth"
                 :disabled="connecting"
@@ -329,8 +357,8 @@
                 id="play-custom-h"
                 type="number"
                 class="form-control"
-                min="360"
-                max="4320"
+                :min="RESOLUTION_MIN_HEIGHT"
+                :max="RESOLUTION_MAX_HEIGHT"
                 step="2"
                 v-model.number="form.customHeight"
                 :disabled="connecting"
@@ -341,37 +369,12 @@
           <div class="row g-3 mb-3 align-items-end">
             <!-- Bitrate -->
             <div class="col-md-8">
-              <div class="d-flex justify-content-between align-items-center mb-1">
-                <label for="play-bitrate" class="form-label mb-0">{{ $t('play.bitrate') }}</label>
-                <div class="input-group input-group-sm" style="width: 118px;">
-                  <input
-                    type="number"
-                    class="form-control text-end"
-                    :min="BITRATE_MIN_MBPS"
-                    :max="BITRATE_MAX_MBPS"
-                    step="1"
-                    v-model.number="form.bitrateMbps"
-                    :disabled="connecting"
-                  />
-                  <span class="input-group-text">Mbps</span>
-                </div>
-              </div>
-              <input
-                id="play-bitrate"
-                type="range"
-                class="form-range"
-                :min="BITRATE_MIN_MBPS"
-                :max="BITRATE_MAX_MBPS"
-                step="1"
-                v-model.number="form.bitrateMbps"
+              <PlayBitrateControl
+                variant="form"
+                input-id="play-bitrate"
                 :disabled="connecting"
+                v-model="form.bitrateMbps"
               />
-              <div class="d-flex justify-content-between small text-muted">
-                <span>1 Mbps</span>
-                <span>50 Mbps</span>
-                <span>150 Mbps</span>
-                <span>500 Mbps</span>
-              </div>
             </div>
 
             <!-- Codec -->
@@ -383,6 +386,52 @@
                 <option value="av1" :disabled="!availableCodecs.includes('av1')">AV1</option>
                 <option value="h264" :disabled="!availableCodecs.includes('h264')">H.264</option>
               </select>
+            </div>
+          </div>
+
+          <div class="row g-3 mb-4">
+            <!-- Color Space / Gamut -->
+            <div class="col-md-3 col-6">
+              <label for="play-color-space" class="form-label">{{ $t('play.color_space') }}</label>
+              <select id="play-color-space" class="form-select" v-model="form.colorSpace" :disabled="connecting">
+                <option value="bt709">{{ $t('play.color_space_bt709') }}</option>
+                <option value="p3">{{ $t('play.color_space_p3') }}</option>
+                <option value="bt2020">{{ $t('play.color_space_bt2020') }}</option>
+              </select>
+            </div>
+
+            <!-- Color Depth -->
+            <div class="col-md-3 col-6">
+              <label for="play-bit-depth" class="form-label">{{ $t('play.bit_depth') }}</label>
+              <select id="play-bit-depth" class="form-select" v-model.number="form.bitDepth" :disabled="connecting">
+                <option :value="8">{{ $t('play.bit_depth_8') }}</option>
+                <option :value="10">{{ $t('play.bit_depth_10') }}</option>
+              </select>
+            </div>
+
+            <!-- Chroma Subsampling -->
+            <div class="col-md-3 col-6">
+              <label for="play-chroma" class="form-label">{{ $t('play.chroma_subsampling') }}</label>
+              <select id="play-chroma" class="form-select" v-model="form.chromaSubsampling" :disabled="connecting">
+                <option value="420">{{ $t('play.chroma_420') }}</option>
+                <option value="444">{{ $t('play.chroma_444') }}</option>
+              </select>
+            </div>
+
+            <!-- HDR Dynamic Range -->
+            <div class="col-md-3 col-6">
+              <label for="play-hdr-mode" class="form-label">{{ $t('play.hdr_mode') }}</label>
+              <select id="play-hdr-mode" class="form-select" v-model="form.hdrMode" :disabled="connecting">
+                <option value="sdr">{{ $t('play.hdr_sdr') }}</option>
+                <option value="pq">{{ $t('play.hdr_pq') }}</option>
+                <option value="hlg">{{ $t('play.hdr_hlg') }}</option>
+              </select>
+            </div>
+            <div
+              v-if="form.bitDepth === 10 || form.chromaSubsampling === '444' || form.hdrMode !== 'sdr' || form.colorSpace === 'bt2020'"
+              class="col-12 form-text mt-1"
+            >
+              {{ $t('play.video_profile_browser_fallback_hint') }}
             </div>
           </div>
 
@@ -414,6 +463,7 @@
               <select id="play-jitter-mode" class="form-select" v-model="form.jitterMode" :disabled="connecting">
                 <option value="ultra">{{ $t('play.jitter_ultra') }}</option>
                 <option value="balanced">{{ $t('play.jitter_balanced') }}</option>
+                <option value="smooth">{{ $t('play.jitter_smooth') }}</option>
               </select>
             </div>
           </div>
@@ -787,7 +837,7 @@
             <button
               type="submit"
               class="btn btn-primary d-inline-flex align-items-center gap-2 px-4"
-              :disabled="connecting || disconnectingAll || loadingConfig || apps.length === 0"
+              :disabled="connecting || disconnectingAll || loadingConfig || apps.length === 0 || isSelectedAppMissing"
             >
               <span v-if="connecting" class="spinner-border spinner-border-sm" role="status" aria-hidden="true"></span>
               <Play v-else :size="16" />
@@ -804,18 +854,22 @@
 import { computed, nextTick, ref, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { FolderUp, MonitorPlay, Play, Power, RefreshCw, SlidersHorizontal } from 'lucide-vue-next';
+import PlayBitrateControl from './PlayBitrateControl.vue';
 import {
   BACKGROUND_FPS_OPTIONS,
-  BITRATE_MAX_MBPS,
-  BITRATE_MIN_MBPS,
   BUILTIN_SCENE_PRESETS,
   FPS_MAX,
   FPS_MIN,
   FPS_OPTIONS,
   HIDPI_SCALE_OPTIONS,
+  RESOLUTION_MAX_HEIGHT,
+  RESOLUTION_MAX_WIDTH,
+  RESOLUTION_MIN_HEIGHT,
+  RESOLUTION_MIN_WIDTH,
   RESOLUTION_PRESETS,
   SHARPNESS_PRESETS,
   clampStreamFps,
+  selectedAppId,
 } from './play_settings.js';
 
 const { t } = useI18n();
@@ -854,12 +908,32 @@ const emit = defineEmits([
 ]);
 
 const backupFileInputRef = ref(null);
+const effectiveSelectedAppId = computed(() => selectedAppId(props.apps, props.form.appid));
+const isSelectedAppMissing = computed(
+  () => props.apps.length > 0 && !props.apps.some((app) => (app.id ?? app.index) === effectiveSelectedAppId.value)
+);
+const savingPreset = ref(false);
+const presetNameDraft = ref('');
+const presetNameInputRef = ref(null);
 
-function onSaveScenePreset() {
-  const name = typeof window !== 'undefined' ? window.prompt(t('play.preset_save_prompt'), '') : '';
-  if (name && name.trim()) {
-    emit('save-scene-preset', name.trim());
-  }
+function startSaveScenePreset() {
+  savingPreset.value = true;
+  presetNameDraft.value = '';
+  nextTick(() => {
+    presetNameInputRef.value?.focus();
+  });
+}
+
+function cancelSaveScenePreset() {
+  savingPreset.value = false;
+  presetNameDraft.value = '';
+}
+
+function confirmSaveScenePreset() {
+  const name = presetNameDraft.value.trim();
+  if (!name) return;
+  emit('save-scene-preset', name);
+  cancelSaveScenePreset();
 }
 
 function triggerBackupImport() {
@@ -1190,16 +1264,7 @@ const activeSessionBadges = computed(() => {
   width: 100%;
 }
 
-.spin-icon {
-  animation: play-spin 0.9s linear infinite;
-}
-
-@keyframes play-spin {
-  from {
-    transform: rotate(0deg);
-  }
-  to {
-    transform: rotate(360deg);
-  }
+.play-preset-save-inline {
+  width: 220px;
 }
 </style>

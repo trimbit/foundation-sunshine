@@ -5,6 +5,7 @@ import {
   isEditableElement,
   isNativeClientPasteEvent,
   pngBlobSignature,
+  pngBytesSignature,
   pngSignature,
 } from '../../src_assets/common/play/src/play_clipboard.js';
 import {
@@ -27,9 +28,13 @@ test('pure clipboard helpers detect editable elements, native paste chords, and 
   assert.equal(isNativeClientPasteEvent({ ctrlKey: true, code: 'KeyV' }, false), true);
   assert.equal(isNativeClientPasteEvent({ shiftKey: true, code: 'Insert' }, false), true);
 
-  const b64 = 'A'.repeat(40) + 'B'.repeat(40);
+  const bytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]);
+  const b64 = Buffer.from(bytes).toString('base64');
   assert.equal(pngSignature(''), '');
-  assert.equal(pngSignature(b64), `80:${'A'.repeat(32)}:${'B'.repeat(32)}`);
+  assert.equal(pngBytesSignature(new Uint8Array()), '');
+  const expectedSig = pngBytesSignature(bytes);
+  assert.ok(expectedSig.startsWith(`png:${bytes.byteLength}:`));
+  assert.equal(pngSignature(b64), expectedSig);
 });
 
 test('PlayClipboardController syncs local clipboard on granted paste shortcut and avoids duplicate sends', async () => {
@@ -243,9 +248,11 @@ test('PlayClipboardController retries pending PNG on user gesture and coalesces 
       compoundCoalesceMs: 30,
     });
 
-    const pngBlob = new Blob([new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1, 2, 3, 4])], { type: 'image/png' });
+    const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1, 2, 3, 4]);
+    const pngBlob = new Blob([pngBytes], { type: 'image/png' });
     const sig = await pngBlobSignature(pngBlob);
-    assert.ok(sig.startsWith('blob:8:'));
+    assert.ok(sig.startsWith('png:8:'));
+    assert.equal(sig, pngSignature(Buffer.from(pngBytes).toString('base64')));
 
     // Single PNG write fails while unfocused -> stays pending until pointerdown flush
     await ctrl.handleIncomingPngBlob(pngBlob, 0);
@@ -397,4 +404,228 @@ test('WebRtcStreamSession offloads large clipboard payloads to HTTPS blob and pa
   } finally {
     globalThis.fetch = prevFetch;
   }
+});
+
+test('PlayClipboardController suppresses PNG echo consistently across inline base64 and Blob paths', async () => {
+  const prevClipboardItem = globalThis.ClipboardItem;
+  class FakeClipboardItem {
+    constructor(data) {
+      this.data = data;
+    }
+  }
+  globalThis.ClipboardItem = FakeClipboardItem;
+
+  try {
+    const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 9, 8, 7, 6]);
+    const pngBase64 = Buffer.from(pngBytes).toString('base64');
+    const pngBlob = new Blob([pngBytes], { type: 'image/png' });
+    const sentPngs = [];
+
+    const ctrl = new PlayClipboardController({
+      isStreaming: () => true,
+      isEnabled: () => true,
+      getSession: () => ({
+        sendClipboardPng: (b64) => {
+          sentPngs.push(b64);
+          return true;
+        },
+        sendClipboardPngBlob: async (blob) => {
+          sentPngs.push(blob);
+          return true;
+        },
+      }),
+      navigatorObj: {
+        clipboard: {
+          write: async () => {},
+          read: async () => [{ types: ['image/png'], getType: async () => pngBlob }],
+        },
+      },
+      documentObj: { hasFocus: () => true },
+    });
+
+    // Host sends inline base64 PNG; local clipboard read returns equivalent Blob -> must NOT echo back
+    await ctrl.handleIncomingPng(pngBase64, 0);
+    await ctrl.syncToHost(false);
+    assert.equal(sentPngs.length, 0);
+    // Explicit user sync still forces send when requested
+    await ctrl.syncToHost(true);
+    assert.equal(sentPngs.length, 1);
+    ctrl.destroy();
+  } finally {
+    if (prevClipboardItem === undefined) delete globalThis.ClipboardItem;
+    else globalThis.ClipboardItem = prevClipboardItem;
+  }
+});
+
+test('host pasteboard acknowledgement controls paste, retries and disconnect', async () => {
+  const session = new WebRtcStreamSession();
+  session.clipboardAck = true;
+  const messages = [];
+  const notices = [];
+  session.sendControlJson = (message) => { messages.push(message); return true; };
+  let pastes = 0;
+  const ctrl = new PlayClipboardController({
+    isStreaming: () => true,
+    isEnabled: () => true,
+    getSession: () => session,
+    getInputHandler: () => ({ releaseKeyboardInputs() {}, sendKeyCombo() { pastes++; } }),
+    navigatorObj: { clipboard: { readText: async () => 'same text' } },
+    onToast: (message) => notices.push(message),
+  });
+  const paste = () => ctrl.syncAndTriggerRemotePaste({ kind: 'text', text: 'same text' }, {}, ctrl.pasteToken);
+  const acknowledge = (ok) => session._handleControlMessage(JSON.stringify({
+    type: 'clipboard_ack', requestId: messages.at(-1).requestId, ok,
+  }));
+
+  const failed = paste();
+  acknowledge(false);
+  await failed;
+  assert.equal(pastes, 0);
+  const retry = paste();
+  assert.equal(messages.length, 2);
+  assert.equal(pastes, 0);
+  acknowledge(true);
+  await retry;
+  await paste();
+  assert.equal(pastes, 2);
+  assert.equal(messages.length, 2);
+
+  const pending = session.sendClipboardText('pending');
+  await session.disconnect({ notifyServer: false });
+  assert.equal(await pending, false);
+  assert.equal(session._clipboardPending.size, 0);
+  assert.deepEqual(notices, ['Clipboard sync failed']);
+});
+
+test('PlayClipboardController supports virtual smart paste, virtual copy, and bidirectional sync', async () => {
+  const sentTexts = [];
+  const writtenLocal = [];
+  const sentCombos = [];
+  const toasts = [];
+  let hostPlatform = 'macos';
+  let localText = 'local-snippet';
+  let allowLocalRead = true;
+  let allowLocalWrite = true;
+  let syncEnabled = true;
+
+  const ctrl = new PlayClipboardController({
+    isStreaming: () => true,
+    isEnabled: () => syncEnabled,
+    getHostPlatform: () => hostPlatform,
+    getSession: () => ({
+      clipboardAck: true,
+      sendClipboardText: async (text) => {
+        sentTexts.push(text);
+        return true;
+      },
+    }),
+    getInputHandler: () => ({
+      releaseKeyboardInputs() {},
+      sendKeyCombo(modifierVks, keyVk, modifiersMask) {
+        sentCombos.push({ modifierVks, keyVk, modifiersMask });
+      },
+    }),
+    navigatorObj: {
+      clipboard: {
+        readText: async () => {
+          if (!allowLocalRead) throw new Error('denied');
+          return localText;
+        },
+        writeText: async (text) => {
+          if (!allowLocalWrite) throw new Error('blocked');
+          writtenLocal.push(text);
+          localText = text;
+        },
+      },
+    },
+    documentObj: { hasFocus: () => true, activeElement: { tagName: 'BUTTON' } },
+    onToast: (msg) => toasts.push(msg),
+    syncSettleDelayTextMs: 0,
+  });
+
+  // 1. Virtual smart paste syncs local clipboard then sends macOS Cmd+V
+  await ctrl.triggerVirtualPaste();
+  assert.deepEqual(sentTexts, ['local-snippet']);
+  assert.equal(sentCombos.length, 1);
+  assert.deepEqual(sentCombos[0].modifierVks, [0x5b]);
+  assert.equal(sentCombos[0].keyVk, 0x56);
+
+  // 2. When local clipboard read fails, virtual smart paste still sends host paste combo (Windows Ctrl+V)
+  hostPlatform = 'windows';
+  allowLocalRead = false;
+  await ctrl.triggerVirtualPaste();
+  assert.equal(sentTexts.length, 1);
+  assert.equal(sentCombos.length, 2);
+  assert.deepEqual(sentCombos[1].modifierVks, [0xa2]);
+  assert.equal(sentCombos[1].keyVk, 0x56);
+
+  // 3. Pending remote clipboard: bidirectional sync flushes remote -> local first without clobbering host
+  allowLocalRead = true;
+  allowLocalWrite = false;
+  await ctrl.handleIncomingText('remote-fresh');
+  assert.equal(ctrl.hasPendingRemoteClipboard(), true);
+
+  // If local write still fails, virtual paste must NOT push stale local text to host
+  localText = 'stale-local';
+  await ctrl.triggerVirtualPaste();
+  assert.equal(sentTexts.length, 1);
+  assert.equal(sentCombos.length, 3);
+
+  // Once browser allows write inside gesture, syncBidirectional writes remote -> local and toasts
+  allowLocalWrite = true;
+  await ctrl.syncBidirectional(true);
+  assert.deepEqual(writtenLocal, ['remote-fresh']);
+  assert.equal(ctrl.hasPendingRemoteClipboard(), false);
+  assert.equal(toasts.at(-1), 'Remote clipboard copied locally');
+
+  // 4. With nothing pending from remote, syncBidirectional pushes local -> host
+  localText = 'pushed-from-local';
+  await ctrl.syncBidirectional(true);
+  assert.deepEqual(sentTexts, ['local-snippet', 'pushed-from-local']);
+  assert.equal(toasts.at(-1), 'Clipboard text synced');
+
+  // 5. Virtual copy flushes pending remote text and sends host copy combo (Ctrl+C on Windows)
+  ctrl.pendingRemoteClipboardText = 'queued-remote';
+  await ctrl.triggerVirtualCopy();
+  assert.equal(ctrl.hasPendingRemoteClipboard(), false);
+  assert.equal(writtenLocal.at(-1), 'queued-remote');
+  assert.equal(sentCombos.at(-1).keyVk, 0x43);
+  assert.deepEqual(sentCombos.at(-1).modifierVks, [0xa2]);
+
+  // 6. When clipboard sync is disabled, virtual paste still sends host paste combo cleanly
+  syncEnabled = false;
+  await ctrl.triggerVirtualPaste();
+  assert.equal(sentCombos.length, 5);
+  assert.equal(sentCombos.at(-1).keyVk, 0x56);
+
+  ctrl.destroy();
+});
+
+test('legacy hosts skip settle delay when clipboard content is already cached', async () => {
+  const session = new WebRtcStreamSession();
+  session.clipboardAck = false;
+  let sendCount = 0;
+  let pastes = 0;
+  session.sendControlJson = () => { sendCount++; return true; };
+  const ctrl = new PlayClipboardController({
+    isStreaming: () => true,
+    isEnabled: () => true,
+    getSession: () => session,
+    getInputHandler: () => ({ releaseKeyboardInputs() {}, sendKeyCombo() { pastes++; } }),
+    syncSettleDelayTextMs: 60,
+  });
+
+  const firstStart = Date.now();
+  await ctrl.syncAndTriggerRemotePaste({ kind: 'text', text: 'cached text' }, {}, ctrl.pasteToken);
+  const firstElapsed = Date.now() - firstStart;
+  assert.equal(sendCount, 1);
+  assert.equal(pastes, 1);
+  assert.ok(firstElapsed >= 45, `expected settle delay on fresh send, got ${firstElapsed}ms`);
+
+  const secondStart = Date.now();
+  await ctrl.syncAndTriggerRemotePaste({ kind: 'text', text: 'cached text' }, {}, ctrl.pasteToken);
+  const secondElapsed = Date.now() - secondStart;
+  assert.equal(sendCount, 1);
+  assert.equal(pastes, 2);
+  assert.ok(secondElapsed < 30, `expected cache hit to skip settle delay, got ${secondElapsed}ms`);
 });

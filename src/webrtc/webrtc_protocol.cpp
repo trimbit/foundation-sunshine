@@ -387,6 +387,72 @@ namespace webrtc {
     return 1;
   }
 
+  namespace {
+    bool parse_nonneg_int(std::string_view s, int &out) noexcept {
+      if (s.empty()) {
+        return false;
+      }
+      int val = 0;
+      for (char ch : s) {
+        if (ch < '0' || ch > '9') {
+          return false;
+        }
+        if (val > 1000000) {
+          return false;
+        }
+        val = val * 10 + (ch - '0');
+      }
+      out = val;
+      return true;
+    }
+  }  // namespace
+
+  int parse_hevc_profile_id(std::string_view lower_fmtp) {
+    std::size_t pos = 0;
+    while (pos < lower_fmtp.size()) {
+      const std::size_t semi = lower_fmtp.find(';', pos);
+      const std::size_t end = (semi == std::string_view::npos) ? lower_fmtp.size() : semi;
+      const std::string_view token = trim_ascii(lower_fmtp.substr(pos, end - pos));
+      const std::size_t eq = token.find('=');
+      if (eq != std::string_view::npos) {
+        const std::string_view key = trim_ascii(token.substr(0, eq));
+        if (iequals_ascii(key, "profile-id"sv)) {
+          const std::string_view val = trim_ascii(token.substr(eq + 1));
+          int parsed = 0;
+          if (!val.empty() && parse_nonneg_int(val, parsed) && parsed > 0) {
+            return parsed;
+          }
+          return 1;
+        }
+      }
+      pos = (semi == std::string_view::npos) ? lower_fmtp.size() : (semi + 1);
+    }
+    return 1;  // Unspecified profile-id defaults to Main (1) in RFC 7798
+  }
+
+  int parse_av1_profile(std::string_view lower_fmtp) {
+    std::size_t pos = 0;
+    while (pos < lower_fmtp.size()) {
+      const std::size_t semi = lower_fmtp.find(';', pos);
+      const std::size_t end = (semi == std::string_view::npos) ? lower_fmtp.size() : semi;
+      const std::string_view token = trim_ascii(lower_fmtp.substr(pos, end - pos));
+      const std::size_t eq = token.find('=');
+      if (eq != std::string_view::npos) {
+        const std::string_view key = trim_ascii(token.substr(0, eq));
+        if (iequals_ascii(key, "profile"sv)) {
+          const std::string_view val = trim_ascii(token.substr(eq + 1));
+          int parsed = 0;
+          if (!val.empty() && parse_nonneg_int(val, parsed)) {
+            return parsed;
+          }
+          return 0;
+        }
+      }
+      pos = (semi == std::string_view::npos) ? lower_fmtp.size() : (semi + 1);
+    }
+    return 0;  // Unspecified AV1 profile defaults to Main (0)
+  }
+
   int hevc_profile_rank(std::string_view lower_fmtp) {
     std::size_t pos = 0;
     while (pos < lower_fmtp.size()) {
@@ -409,7 +475,7 @@ namespace webrtc {
     return 2;  // Unspecified profile-id defaults to Main in RFC 7798
   }
 
-  std::string select_hevc_answer_fmtp(int width, int height, int fps, [[maybe_unused]] std::string_view offer_fmtp) {
+  std::string select_hevc_answer_fmtp(int width, int height, int fps, std::string_view offer_fmtp, int profile_id) {
     const auto w = static_cast<std::uint64_t>(std::max(width, 1));
     const auto h = static_cast<std::uint64_t>(std::max(height, 1));
     const auto f = static_cast<std::uint64_t>(std::max(fps, 1));
@@ -434,7 +500,196 @@ namespace webrtc {
       level = 156;  // Level 5.2 (e.g. 4K120 / 1440p240)
     }
 
-    return "level-id=" + std::to_string(level) + ";profile-id=1;tier-flag=0;tx-mode=SRST";
+    int tier_flag = 0;
+    std::string tx_mode = "SRST";
+    if (!offer_fmtp.empty()) {
+      std::size_t pos = 0;
+      while (pos < offer_fmtp.size()) {
+        const std::size_t semi = offer_fmtp.find(';', pos);
+        const std::size_t end = (semi == std::string_view::npos) ? offer_fmtp.size() : semi;
+        const std::string_view token = trim_ascii(offer_fmtp.substr(pos, end - pos));
+        const std::size_t eq = token.find('=');
+        if (eq != std::string_view::npos) {
+          const std::string_view key = trim_ascii(token.substr(0, eq));
+          const std::string_view val = trim_ascii(token.substr(eq + 1));
+          if (iequals_ascii(key, "tier-flag"sv)) {
+            int parsed_tier = 0;
+            if (parse_nonneg_int(val, parsed_tier) && (parsed_tier == 0 || parsed_tier == 1)) {
+              tier_flag = parsed_tier;
+            }
+          } else if (iequals_ascii(key, "tx-mode"sv)) {
+            if (iequals_ascii(val, "MRST"sv)) {
+              tx_mode = "MRST";
+            } else if (iequals_ascii(val, "SRST"sv)) {
+              tx_mode = "SRST";
+            }
+          }
+        }
+        pos = (semi == std::string_view::npos) ? offer_fmtp.size() : (semi + 1);
+      }
+    }
+
+    const int resolved_profile = (profile_id == 2 || profile_id == 4) ? profile_id : 1;
+    return "level-id=" + std::to_string(level) +
+           ";profile-id=" + std::to_string(resolved_profile) +
+           ";tier-flag=" + std::to_string(tier_flag) +
+           ";tx-mode=" + tx_mode;
+  }
+
+  std::string normalize_jitter_mode(std::string_view mode) {
+    const std::string lower = to_lower_ascii(trim_ascii(mode));
+    if (lower == "balanced") {
+      return "balanced";
+    }
+    if (lower == "smooth") {
+      return "smooth";
+    }
+    return "ultra";
+  }
+
+  std::pair<std::uint16_t, std::uint16_t> resolve_playout_delay_bounds_10ms(std::string_view mode) {
+    if (normalize_jitter_mode(mode) == "ultra") {
+      return {0u, 0u};
+    }
+    return {0u, 4095u};
+  }
+
+  negotiated_video_profile_t negotiate_video_profile(
+    const offer_video_info_t &video_info,
+    const video_profile_request_t &req,
+    const host_video_capabilities_t &host_caps
+  ) {
+    negotiated_video_profile_t out {};
+    out.full_range = req.full_range;
+
+    const std::string req_chroma = to_lower_ascii(trim_ascii(req.chroma));
+    const std::string req_cs = to_lower_ascii(trim_ascii(req.color_space));
+    const std::string req_hdr = to_lower_ascii(trim_ascii(req.hdr_mode));
+
+    const bool want_444 = (req_chroma == "444" || req_chroma == "yuv444");
+    const bool want_hdr_pq = (req_hdr == "pq" || req_hdr == "hdr10");
+    const bool want_hdr_hlg = (req_hdr == "hlg");
+    const bool want_hdr = (want_hdr_pq || want_hdr_hlg) && host_caps.supports_hdr;
+    const bool want_bt2020 = (req_cs == "bt2020" || req_cs == "rec2020");
+    const bool want_p3 = (req_cs == "p3" || req_cs == "display-p3" || req_cs == "display_p3");
+    const bool want_10bit = (req.bit_depth >= 10) || want_hdr || want_bt2020;
+
+    if (req.codec == video_codec_e::hevc) {
+      // Check 4:4:4 (HEVC Format Range Extensions, profile-id=4)
+      if (want_444 && video_info.h265_rext_pt >= 0) {
+        if (want_10bit && host_caps.supports_10bit_yuv444) {
+          out.payload_type = video_info.h265_rext_pt;
+          out.rtx_payload_type = video_info.h265_rext_rtx_pt;
+          out.offer_fmtp = video_info.h265_rext_fmtp;
+          out.hevc_profile_id = 4;
+          out.bit_depth = 10;
+          out.chroma = "444";
+        } else if (host_caps.supports_yuv444) {
+          out.payload_type = video_info.h265_rext_pt;
+          out.rtx_payload_type = video_info.h265_rext_rtx_pt;
+          out.offer_fmtp = video_info.h265_rext_fmtp;
+          out.hevc_profile_id = 4;
+          out.bit_depth = 8;
+          out.chroma = "444";
+        }
+      }
+      // Check 10-bit 4:2:0 (HEVC Main 10, profile-id=2)
+      if (out.payload_type < 0 && want_10bit && host_caps.supports_10bit && video_info.h265_main10_pt >= 0) {
+        out.payload_type = video_info.h265_main10_pt;
+        out.rtx_payload_type = video_info.h265_main10_rtx_pt;
+        out.offer_fmtp = video_info.h265_main10_fmtp;
+        out.hevc_profile_id = 2;
+        out.bit_depth = 10;
+        out.chroma = "420";
+      }
+      // Default / fallback: HEVC Main 8-bit 4:2:0 (profile-id=1), or Main10 if browser only offered profile-id=2
+      if (out.payload_type < 0) {
+        if (video_info.h265_pt >= 0) {
+          out.payload_type = video_info.h265_pt;
+          out.rtx_payload_type = video_info.h265_rtx_pt;
+          out.offer_fmtp = video_info.h265_fmtp;
+          out.hevc_profile_id = parse_hevc_profile_id(to_lower_ascii(video_info.h265_fmtp));
+          out.bit_depth = (out.hevc_profile_id == 2 && host_caps.supports_10bit) ? 10 : 8;
+          out.chroma = "420";
+        } else if (video_info.h265_main10_pt >= 0 && host_caps.supports_10bit) {
+          out.payload_type = video_info.h265_main10_pt;
+          out.rtx_payload_type = video_info.h265_main10_rtx_pt;
+          out.offer_fmtp = video_info.h265_main10_fmtp;
+          out.hevc_profile_id = 2;
+          out.bit_depth = 10;
+          out.chroma = "420";
+        }
+      }
+    } else if (req.codec == video_codec_e::av1) {
+      if (want_444 && video_info.av1_high_pt >= 0) {
+        if (want_10bit && host_caps.supports_10bit_yuv444) {
+          out.payload_type = video_info.av1_high_pt;
+          out.rtx_payload_type = video_info.av1_high_rtx_pt;
+          out.offer_fmtp = video_info.av1_high_fmtp;
+          out.bit_depth = 10;
+          out.chroma = "444";
+        } else if (host_caps.supports_yuv444) {
+          out.payload_type = video_info.av1_high_pt;
+          out.rtx_payload_type = video_info.av1_high_rtx_pt;
+          out.offer_fmtp = video_info.av1_high_fmtp;
+          out.bit_depth = 8;
+          out.chroma = "444";
+        }
+      }
+      if (out.payload_type < 0 && video_info.av1_pt >= 0) {
+        out.payload_type = video_info.av1_pt;
+        out.rtx_payload_type = video_info.av1_rtx_pt;
+        out.offer_fmtp = video_info.av1_fmtp;
+        // AV1 Main profile (profile=0) supports both 8-bit and 10-bit 4:2:0 per AV1 bitstream specification.
+        out.bit_depth = (want_10bit && host_caps.supports_10bit) ? 10 : 8;
+        out.chroma = "420";
+      }
+    } else {
+      // H.264: 8-bit 4:2:0
+      out.payload_type = video_info.h264_pt;
+      out.rtx_payload_type = video_info.h264_rtx_pt;
+      out.offer_fmtp = video_info.h264_fmtp;
+      out.bit_depth = 8;
+      out.chroma = "420";
+    }
+
+    // Resolve HDR and color space strictly consistent with negotiated bit depth.
+    if (want_hdr && out.bit_depth == 10) {
+      out.hdr_mode = want_hdr_hlg ? "hlg" : "pq";
+      out.color_space = "bt2020";
+    } else {
+      out.hdr_mode = "sdr";
+      if (want_bt2020 && out.bit_depth == 10) {
+        out.color_space = "bt2020";
+      } else if (want_p3) {
+        out.color_space = "p3";
+      } else {
+        out.color_space = "bt709";
+      }
+    }
+
+    out.chroma_sampling_type = (out.chroma == "444") ? 1 : 0;
+    if (out.bit_depth == 10) {
+      out.dynamic_range = (out.hdr_mode == "hlg") ? 2 : 1;
+    } else {
+      out.dynamic_range = 0;
+    }
+
+    int csc_base = 1;  // BT.709
+    if (out.color_space == "p3") {
+      csc_base = 3;  // Display P3
+      out.rtp_color_space = rtp_color_space_t {12, 13, 1, out.full_range};
+    } else if (out.color_space == "bt2020") {
+      csc_base = 2;  // BT.2020
+      const std::uint8_t transfer = (out.hdr_mode == "pq") ? 16u : (out.hdr_mode == "hlg" ? 18u : 14u);
+      out.rtp_color_space = rtp_color_space_t {9, transfer, 9, out.full_range};
+    } else {
+      csc_base = 1;  // BT.709
+      out.rtp_color_space = rtp_color_space_t {1, 1, 1, out.full_range};
+    }
+    out.encoder_csc_mode = (csc_base << 1) | (out.full_range ? 1 : 0);
+
+    return out;
   }
 
 #if !defined(SUNSHINE_ENABLE_WEBRTC) || SUNSHINE_ENABLE_WEBRTC
@@ -498,13 +753,16 @@ namespace webrtc {
           } else if (iequals_ascii(rm->format, "AV1")) {
             const std::string joined_fmtp = join_fmtps(rm->fmtps);
             const auto lower_fmtp = to_lower_ascii(joined_fmtp);
-            // Prefer Main 8-bit profile=0 (or default unspecified profile) over High/Professional profiles
-            // since standard SDR WebRTC streams emit 8-bit 4:2:0 AV1 Main.
+            const int av1_prof = parse_av1_profile(lower_fmtp);
+            if (av1_prof == 1 && video_info.av1_high_pt < 0) {
+              video_info.av1_high_pt = pt;
+              video_info.av1_high_fmtp = joined_fmtp;
+            }
+            // Prefer Main profile=0 (8/10-bit 4:2:0) for primary av1_pt; High profile=1 is stored separately above.
             int rank = 2;
             if (lower_fmtp.find("profile=0") != std::string::npos) {
               rank = 3;
-            } else if (lower_fmtp.find("profile=1") != std::string::npos ||
-                       lower_fmtp.find("profile=2") != std::string::npos) {
+            } else if (av1_prof == 1 || av1_prof == 2) {
               rank = 1;
             }
             if (rank > best_av1_rank) {
@@ -516,6 +774,14 @@ namespace webrtc {
           } else if (iequals_ascii(rm->format, "H265") || iequals_ascii(rm->format, "HEVC")) {
             const std::string joined_fmtp = join_fmtps(rm->fmtps);
             const auto lower_fmtp = to_lower_ascii(joined_fmtp);
+            const int hevc_prof = parse_hevc_profile_id(lower_fmtp);
+            if (hevc_prof == 2 && video_info.h265_main10_pt < 0) {
+              video_info.h265_main10_pt = pt;
+              video_info.h265_main10_fmtp = joined_fmtp;
+            } else if (hevc_prof == 4 && video_info.h265_rext_pt < 0) {
+              video_info.h265_rext_pt = pt;
+              video_info.h265_rext_fmtp = joined_fmtp;
+            }
             const int rank = hevc_profile_rank(lower_fmtp);
             if (rank > best_h265_rank) {
               best_h265_rank = rank;
@@ -552,8 +818,17 @@ namespace webrtc {
         if (video_info.av1_pt >= 0 && apt_to_rtx.contains(video_info.av1_pt)) {
           video_info.av1_rtx_pt = apt_to_rtx[video_info.av1_pt];
         }
+        if (video_info.av1_high_pt >= 0 && apt_to_rtx.contains(video_info.av1_high_pt)) {
+          video_info.av1_high_rtx_pt = apt_to_rtx[video_info.av1_high_pt];
+        }
         if (video_info.h265_pt >= 0 && apt_to_rtx.contains(video_info.h265_pt)) {
           video_info.h265_rtx_pt = apt_to_rtx[video_info.h265_pt];
+        }
+        if (video_info.h265_main10_pt >= 0 && apt_to_rtx.contains(video_info.h265_main10_pt)) {
+          video_info.h265_main10_rtx_pt = apt_to_rtx[video_info.h265_main10_pt];
+        }
+        if (video_info.h265_rext_pt >= 0 && apt_to_rtx.contains(video_info.h265_rext_pt)) {
+          video_info.h265_rext_rtx_pt = apt_to_rtx[video_info.h265_rext_pt];
         }
         if (video_info.h264_pt >= 0 && apt_to_rtx.contains(video_info.h264_pt)) {
           video_info.h264_rtx_pt = apt_to_rtx[video_info.h264_pt];

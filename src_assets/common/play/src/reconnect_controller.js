@@ -120,7 +120,7 @@ export class ReconnectController {
           this.countdownSec = nextSec;
           this._emit();
         }
-      }, 250);
+      }, 1000);
     }
 
     this._retryTimer = this.setTimeoutFn(() => {
@@ -152,6 +152,7 @@ export class ReconnectController {
     this._clearAllTimers();
     const gen = this._gen;
     this.attempt += 1;
+    this._attemptFailure = null;
     this.status = 'attempting';
     this._emit();
 
@@ -171,6 +172,8 @@ export class ReconnectController {
       return;
     }
 
+    // A completed offer cannot supersede a transport failure from this same attempt.
+    if (this._attemptFailure) result = { ok: false, error: this._attemptFailure };
     if (result?.ok) {
       // Keep attempt count until onConnected() confirms ICE reached 'connected',
       // so persistent ICE failures still respect maxAttempts instead of looping forever.
@@ -238,7 +241,10 @@ export class ReconnectController {
 
   onConnectionLost(reason = '') {
     if (this._destroyed || !this.shouldReconnect()) return;
-    if (this.status === 'attempting') return;
+    if (this.status === 'attempting') {
+      this._attemptFailure = reason || 'Connection lost';
+      return;
+    }
 
     this._clearGraceTimers();
     if (reason && !this.lastError) {

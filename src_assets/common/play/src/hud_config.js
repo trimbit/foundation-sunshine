@@ -20,8 +20,18 @@ export const PANEL_OPACITY_STEP = 0.05;
 export const PANEL_BLUR_MIN = 0;
 export const PANEL_BLUR_MAX = 28;
 export const PANEL_BLUR_STEP = 2;
+export const PANEL_BLUR_DEFAULT = 0;
+export const PANEL_BLUR_ENABLED_DEFAULT = 16;
 
 export const HUD_AUTO_HIDE_OPTIONS = [0, 5, 10, 15];
+
+export const HUD_PERF_MODE_OPTIONS = [
+  { id: 'compact', i18nKey: 'play.perf_mode_compact' },
+  { id: 'graph', i18nKey: 'play.perf_mode_graph' },
+  { id: 'detail', i18nKey: 'play.perf_mode_detail' },
+];
+
+const VALID_PERF_MODES = new Set(HUD_PERF_MODE_OPTIONS.map((opt) => opt.id));
 
 export const HUD_EDGE_MODE_OPTIONS = [
   { id: 'off', i18nKey: 'play.off' },
@@ -29,30 +39,50 @@ export const HUD_EDGE_MODE_OPTIONS = [
   { id: 'autohide', i18nKey: 'play.hud_edge_mode_autohide' },
 ];
 
+const VALID_EDGE_MODES = new Set(HUD_EDGE_MODE_OPTIONS.map((opt) => opt.id));
+
 export function getHudEdgeMode(config) {
   if (!config || typeof config !== 'object') return 'icon';
+  if (typeof config.edgeMode === 'string' && VALID_EDGE_MODES.has(config.edgeMode)) {
+    return config.edgeMode;
+  }
   if (config.edgeAutoHide) return 'autohide';
   return config.edgeDockIcon !== false ? 'icon' : 'off';
 }
 
 export function setHudEdgeMode(config, mode) {
+  if (!config || typeof config !== 'object' || !VALID_EDGE_MODES.has(mode)) return false;
+  config.edgeMode = mode;
+  // Backward-compatible derived flags until PlayHudBar migrates to edgeMode in Phase 3
+  config.edgeDockIcon = mode === 'icon';
+  config.edgeAutoHide = mode === 'autohide';
+  return true;
+}
+
+export function getEffectivePanelBlur(config) {
+  if (!config || typeof config !== 'object') return PANEL_BLUR_DEFAULT;
+  if (config.backdropBlur === false) return 0;
+  const raw = Number(config.panelBlur);
+  if (!Number.isFinite(raw)) {
+    return config.backdropBlur === true ? PANEL_BLUR_ENABLED_DEFAULT : PANEL_BLUR_DEFAULT;
+  }
+  return Math.round(clamp(roundStep(raw, PANEL_BLUR_STEP), PANEL_BLUR_MIN, PANEL_BLUR_MAX));
+}
+
+export function setHudPanelBlur(config, px) {
   if (!config || typeof config !== 'object') return false;
-  if (mode === 'off') {
-    config.edgeDockIcon = false;
-    config.edgeAutoHide = false;
-    return true;
+  const next = Math.round(clamp(roundStep(Number(px) || 0, PANEL_BLUR_STEP), PANEL_BLUR_MIN, PANEL_BLUR_MAX));
+  config.panelBlur = next;
+  if ('backdropBlur' in config) {
+    delete config.backdropBlur;
   }
-  if (mode === 'icon') {
-    config.edgeDockIcon = true;
-    config.edgeAutoHide = false;
-    return true;
-  }
-  if (mode === 'autohide') {
-    config.edgeDockIcon = false;
-    config.edgeAutoHide = true;
-    return true;
-  }
-  return false;
+  return true;
+}
+
+export function toggleHudPanelBlur(config) {
+  if (!config || typeof config !== 'object') return false;
+  const enabled = getEffectivePanelBlur(config) > 0;
+  return setHudPanelBlur(config, enabled ? 0 : PANEL_BLUR_ENABLED_DEFAULT);
 }
 
 export const PLAY_ACCENT_THEMES = [
@@ -166,20 +196,13 @@ export function buildPlayThemeVars(config) {
     PANEL_OPACITY_MIN,
     PANEL_OPACITY_MAX
   );
-  const noBlurBoost = config?.backdropBlur === false ? 0.12 : 0;
+  const blurPx = getEffectivePanelBlur(config);
+  const noBlurBoost = blurPx === 0 ? 0.12 : 0;
   const drawerAlpha = Number(clamp(baseAlpha + noBlurBoost, 0.25, 0.98).toFixed(2));
   const panelAlpha = Number(clamp(baseAlpha * 0.92 + noBlurBoost, 0.2, 0.98).toFixed(2));
   const barAlpha = Number(clamp(baseAlpha * 0.86 + noBlurBoost, 0.18, 0.96).toFixed(2));
   const modalAlpha = Number(clamp(Math.max(baseAlpha, baseAlpha + 0.06) + noBlurBoost * 0.5, 0.3, 0.98).toFixed(2));
 
-  const rawPanelBlur = Number(config?.panelBlur);
-  const blurPx = config?.backdropBlur === false
-    ? 0
-    : clamp(
-        Math.round(Number.isFinite(rawPanelBlur) ? rawPanelBlur : 16),
-        PANEL_BLUR_MIN,
-        PANEL_BLUR_MAX
-      );
   const barBlurPx = Math.round(blurPx * 0.75);
   const panelBlurPx = Math.round(blurPx * 0.9);
   const subtleBlurPx = Math.round(blurPx * 0.45);
@@ -239,15 +262,17 @@ export function createDefaultHudConfig({ isTouch = false } = {}) {
     scale: 1.0,
     opacity: isTouch ? 0.92 : 0.95,
     panelOpacity: 0.82,
-    panelBlur: 16,
+    panelBlur: PANEL_BLUR_DEFAULT,
     accentTheme: 'violet',
     customAccent: '#7c5cff',
     hoverOpaque: true,
-    backdropBlur: false,
     showGrip: true,
     showStatusDot: true,
     showBitrateTarget: !isTouch,
     autoHideSec: 0,
+    lockPosition: false,
+    perfOverlayMode: 'graph',
+    edgeMode: 'icon',
     edgeDockIcon: true,
     edgeAutoHide: false,
     stats,
@@ -393,6 +418,24 @@ export function normalizeHudConfig(raw, { isTouch = false } = {}) {
     return defaults;
   }
 
+  const edgeMode =
+    typeof raw.edgeMode === 'string' && VALID_EDGE_MODES.has(raw.edgeMode)
+      ? raw.edgeMode
+      : raw.edgeAutoHide === true
+        ? 'autohide'
+        : raw.edgeDockIcon === false
+          ? 'off'
+          : defaults.edgeMode;
+
+  let panelBlur = defaults.panelBlur;
+  if (raw.backdropBlur === false) {
+    panelBlur = 0;
+  } else if (typeof raw.panelBlur === 'number' && Number.isFinite(raw.panelBlur)) {
+    panelBlur = Math.round(clamp(roundStep(raw.panelBlur, PANEL_BLUR_STEP), PANEL_BLUR_MIN, PANEL_BLUR_MAX));
+  } else if (raw.backdropBlur === true) {
+    panelBlur = PANEL_BLUR_ENABLED_DEFAULT;
+  }
+
   const out = {
     scale:
       typeof raw.scale === 'number' && Number.isFinite(raw.scale)
@@ -406,10 +449,7 @@ export function normalizeHudConfig(raw, { isTouch = false } = {}) {
       typeof raw.panelOpacity === 'number' && Number.isFinite(raw.panelOpacity)
         ? Number(clamp(roundStep(raw.panelOpacity, PANEL_OPACITY_STEP), PANEL_OPACITY_MIN, PANEL_OPACITY_MAX).toFixed(2))
         : defaults.panelOpacity,
-    panelBlur:
-      typeof raw.panelBlur === 'number' && Number.isFinite(raw.panelBlur)
-        ? Math.round(clamp(roundStep(raw.panelBlur, PANEL_BLUR_STEP), PANEL_BLUR_MIN, PANEL_BLUR_MAX))
-        : defaults.panelBlur,
+    panelBlur,
     accentTheme:
       typeof raw.accentTheme === 'string' && VALID_ACCENT_IDS.has(raw.accentTheme)
         ? raw.accentTheme
@@ -419,7 +459,6 @@ export function normalizeHudConfig(raw, { isTouch = false } = {}) {
         ? raw.customAccent.toLowerCase()
         : defaults.customAccent,
     hoverOpaque: typeof raw.hoverOpaque === 'boolean' ? raw.hoverOpaque : defaults.hoverOpaque,
-    backdropBlur: typeof raw.backdropBlur === 'boolean' ? raw.backdropBlur : defaults.backdropBlur,
     showGrip: typeof raw.showGrip === 'boolean' ? raw.showGrip : defaults.showGrip,
     showStatusDot: typeof raw.showStatusDot === 'boolean' ? raw.showStatusDot : defaults.showStatusDot,
     showBitrateTarget: typeof raw.showBitrateTarget === 'boolean' ? raw.showBitrateTarget : defaults.showBitrateTarget,
@@ -427,13 +466,14 @@ export function normalizeHudConfig(raw, { isTouch = false } = {}) {
       typeof raw.autoHideSec === 'number' && HUD_AUTO_HIDE_OPTIONS.includes(raw.autoHideSec)
         ? raw.autoHideSec
         : defaults.autoHideSec,
-    edgeDockIcon:
-      (typeof raw.edgeAutoHide === 'boolean' ? raw.edgeAutoHide : defaults.edgeAutoHide)
-        ? false
-        : typeof raw.edgeDockIcon === 'boolean'
-          ? raw.edgeDockIcon
-          : defaults.edgeDockIcon,
-    edgeAutoHide: typeof raw.edgeAutoHide === 'boolean' ? raw.edgeAutoHide : defaults.edgeAutoHide,
+    lockPosition: typeof raw.lockPosition === 'boolean' ? raw.lockPosition : defaults.lockPosition,
+    perfOverlayMode:
+      typeof raw.perfOverlayMode === 'string' && VALID_PERF_MODES.has(raw.perfOverlayMode)
+        ? raw.perfOverlayMode
+        : defaults.perfOverlayMode,
+    edgeMode,
+    edgeDockIcon: edgeMode === 'icon',
+    edgeAutoHide: edgeMode === 'autohide',
     stats: { ...defaults.stats },
     buttonOrder: [],
     visibleButtons: { ...defaults.visibleButtons },
@@ -507,11 +547,11 @@ export function applyHudPreset(target, presetId, { includeTheme = false } = {}) 
   target.showBitrateTarget = next.showBitrateTarget;
   if (includeTheme) {
     target.autoHideSec = next.autoHideSec;
-    target.edgeDockIcon = next.edgeDockIcon;
-    target.edgeAutoHide = next.edgeAutoHide;
-    target.backdropBlur = next.backdropBlur;
+    target.lockPosition = next.lockPosition;
+    target.perfOverlayMode = next.perfOverlayMode;
+    setHudEdgeMode(target, next.edgeMode);
+    setHudPanelBlur(target, next.panelBlur);
     target.panelOpacity = next.panelOpacity;
-    target.panelBlur = next.panelBlur;
     target.accentTheme = next.accentTheme;
     target.customAccent = next.customAccent;
   }
@@ -523,6 +563,39 @@ export function applyHudPreset(target, presetId, { includeTheme = false } = {}) 
     target.visibleButtons[id] = next.visibleButtons[id];
   }
   return true;
+}
+
+const HUD_PRESET_SNAPSHOTS = HUD_PRESETS.map((preset) => ({
+  id: preset.id,
+  config: preset.build(),
+}));
+
+export function findActiveHudPresetId(config) {
+  if (!config || typeof config !== 'object') return '';
+  for (const snap of HUD_PRESET_SNAPSHOTS) {
+    const p = snap.config;
+    if (
+      Math.abs(Number(config.scale) - Number(p.scale)) >= 0.005 ||
+      Math.abs(Number(config.opacity) - Number(p.opacity)) >= 0.005 ||
+      Boolean(config.hoverOpaque) !== Boolean(p.hoverOpaque) ||
+      Boolean(config.showGrip) !== Boolean(p.showGrip) ||
+      Boolean(config.showStatusDot) !== Boolean(p.showStatusDot) ||
+      Boolean(config.showBitrateTarget) !== Boolean(p.showBitrateTarget)
+    ) {
+      continue;
+    }
+    const statsMatch = HUD_STAT_ITEMS.every(
+      (item) => Boolean(config.stats?.[item.id]) === Boolean(p.stats?.[item.id])
+    );
+    if (!statsMatch) continue;
+    const buttonsMatch = HUD_BUTTON_ITEMS.every(
+      (item) => Boolean(config.visibleButtons?.[item.id]) === Boolean(p.visibleButtons?.[item.id])
+    );
+    if (buttonsMatch) {
+      return snap.id;
+    }
+  }
+  return '';
 }
 
 export function moveHudButton(config, buttonId, delta) {
@@ -552,28 +625,9 @@ export function hasAnyVisibleStat(config) {
   return ALL_STAT_IDS.some((id) => Boolean(config.stats[id]));
 }
 
-export const HUD_STAT_DIGIT_BOUNDS = {
-  fps: { min: 3, max: 4 },
-  bitrate: { min: 2, max: 4 },
-  bitrateTarget: { min: 2, max: 3 },
-  rtt: { min: 2, max: 4 },
-  decode: { min: 2, max: 3 },
-  loss: { min: 2, max: 3 },
-};
-
 function finiteOrZero(val) {
   const n = Number(val);
   return Number.isFinite(n) ? n : 0;
-}
-
-function integerCharLength(formatted) {
-  if (typeof formatted !== 'string' || !formatted.length) return 1;
-  const dotIdx = formatted.indexOf('.');
-  return dotIdx >= 0 ? dotIdx : formatted.length;
-}
-
-function clampDigits(val, bounds) {
-  return clamp(Math.trunc(val), bounds.min, bounds.max);
 }
 
 export function formatHudStats(stats = {}, liveBitrateMbps = 0) {
@@ -591,87 +645,5 @@ export function formatHudStats(stats = {}, liveBitrateMbps = 0) {
     rttExpanded: rttMs.toFixed(1),
     decode: decodeMs.toFixed(1),
     loss: lossPct.toFixed(1),
-  };
-}
-
-export function createHudStatWidthState() {
-  return {
-    fps: HUD_STAT_DIGIT_BOUNDS.fps.min,
-    bitrate: HUD_STAT_DIGIT_BOUNDS.bitrate.min,
-    bitrateTarget: HUD_STAT_DIGIT_BOUNDS.bitrateTarget.min,
-    rtt: HUD_STAT_DIGIT_BOUNDS.rtt.min,
-    decode: HUD_STAT_DIGIT_BOUNDS.decode.min,
-    loss: HUD_STAT_DIGIT_BOUNDS.loss.min,
-  };
-}
-
-export function updateHudStatWidthState(
-  state,
-  formatted,
-  { configuredBitrateMbps = 0, liveBitrateMbps = 0 } = {}
-) {
-  if (!state || !formatted) return state;
-  const peakTarget = Math.max(finiteOrZero(configuredBitrateMbps), finiteOrZero(liveBitrateMbps));
-  const bitrateFloor = peakTarget >= 80 ? 3 : HUD_STAT_DIGIT_BOUNDS.bitrate.min;
-  const targetFloor = peakTarget >= 100 ? 3 : HUD_STAT_DIGIT_BOUNDS.bitrateTarget.min;
-
-  state.fps = clampDigits(
-    Math.max(state.fps, integerCharLength(formatted.fps)),
-    HUD_STAT_DIGIT_BOUNDS.fps
-  );
-  state.bitrate = clampDigits(
-    Math.max(state.bitrate, bitrateFloor, integerCharLength(formatted.bitrate)),
-    HUD_STAT_DIGIT_BOUNDS.bitrate
-  );
-  state.bitrateTarget = clampDigits(
-    Math.max(state.bitrateTarget, targetFloor, integerCharLength(formatted.bitrateTarget)),
-    HUD_STAT_DIGIT_BOUNDS.bitrateTarget
-  );
-  state.rtt = clampDigits(
-    Math.max(
-      state.rtt,
-      integerCharLength(formatted.rttCompact),
-      integerCharLength(formatted.rttExpanded)
-    ),
-    HUD_STAT_DIGIT_BOUNDS.rtt
-  );
-  state.decode = clampDigits(
-    Math.max(state.decode, integerCharLength(formatted.decode)),
-    HUD_STAT_DIGIT_BOUNDS.decode
-  );
-  state.loss = clampDigits(
-    Math.max(state.loss, integerCharLength(formatted.loss)),
-    HUD_STAT_DIGIT_BOUNDS.loss
-  );
-  return state;
-}
-
-export function buildHudStatReserves(
-  state,
-  { configuredBitrateMbps = 0, liveBitrateMbps = 0 } = {}
-) {
-  const s = state || createHudStatWidthState();
-  const peakTarget = Math.max(finiteOrZero(configuredBitrateMbps), finiteOrZero(liveBitrateMbps));
-  const fpsDigits = clampDigits(s.fps, HUD_STAT_DIGIT_BOUNDS.fps);
-  const bitrateDigits = clampDigits(
-    Math.max(s.bitrate, peakTarget >= 80 ? 3 : HUD_STAT_DIGIT_BOUNDS.bitrate.min),
-    HUD_STAT_DIGIT_BOUNDS.bitrate
-  );
-  const targetDigits = clampDigits(
-    Math.max(s.bitrateTarget, peakTarget >= 100 ? 3 : HUD_STAT_DIGIT_BOUNDS.bitrateTarget.min),
-    HUD_STAT_DIGIT_BOUNDS.bitrateTarget
-  );
-  const rttDigits = clampDigits(s.rtt, HUD_STAT_DIGIT_BOUNDS.rtt);
-  const decodeDigits = clampDigits(s.decode, HUD_STAT_DIGIT_BOUNDS.decode);
-  const lossDigits = clampDigits(s.loss, HUD_STAT_DIGIT_BOUNDS.loss);
-
-  return {
-    fps: '8'.repeat(fpsDigits),
-    bitrate: `${'8'.repeat(bitrateDigits)}.8`,
-    bitrateTarget: '8'.repeat(targetDigits),
-    rttCompact: '8'.repeat(rttDigits),
-    rttExpanded: `${'8'.repeat(rttDigits)}.8`,
-    decode: `${'8'.repeat(decodeDigits)}.8`,
-    loss: `${'8'.repeat(lossDigits)}.8`,
   };
 }

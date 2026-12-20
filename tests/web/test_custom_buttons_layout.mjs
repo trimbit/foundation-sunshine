@@ -10,6 +10,7 @@ import {
   applyOrientationLayoutToButton,
   autoArrangeButtonsForOrientation,
   clampButtonPosition,
+  clampDockPosition,
   clampFabPosition,
   clampPanelCoords,
   classifySoftKeyboardBehavior,
@@ -19,7 +20,10 @@ import {
   computeButtonStyle,
   computeCircleSize,
   computeDistributedPositions,
+  computeDockAutoColumns,
+  computeDockTrayPlacement,
   computeDraggedButtonPosition,
+  computeDraggedDockPosition,
   computeDraggedFabPosition,
   computeDuplicateOffsetPosition,
   computeFabStyle,
@@ -35,10 +39,14 @@ import {
   getNextTriggerMode,
   getOppositeOrientation,
   getViewportOrientation,
+  groupProfileButtonsByDock,
+  partitionProfileButtons,
   rectsOverlapPx,
   resolveButtonGeometryForOrientation,
+  resolveDockVisualEdge,
   resolveFabPositionForOrientation,
   resolveNonOverlappingLayout,
+  setButtonSyncOrientationSize,
   supportsTriggerMode,
 } from '../../src_assets/common/play/src/custom_buttons_layout.js';
 
@@ -329,7 +337,8 @@ test('trigger mode helpers and adjustTemplateForPlatform respect hostPlatform', 
   assert.equal(getNextTriggerMode('scroll', 'hold'), 'autotap');
 
   const copyAllTpl = {
-    label: '全选复制',
+    templateId: 'select_all_copy',
+    label: 'Select All & Copy',
     type: 'macro',
     macroSteps: [
       { kind: 'combo', modifiers: [0x5b], vk: 0x41 },
@@ -387,6 +396,90 @@ test('getViewportOrientation and orientation layout mutation isolate portrait an
     height: 40,
     hasExplicitLayout: true,
   });
+});
+
+test('setButtonSyncOrientationSize keeps width/height identical across orientations while positions stay independent', () => {
+  const btn = {
+    id: 'sync1',
+    xPct: 9,
+    yPct: 76,
+    width: 50,
+    height: 42,
+    layouts: {
+      landscape: { xPct: 9, yPct: 76, width: 50, height: 42 },
+      portrait: { xPct: 12, yPct: 79, width: 56, height: 46 },
+    },
+  };
+
+  // Enable while editing landscape -> immediately syncs both orientations to landscape size (50x42)
+  setButtonSyncOrientationSize(btn, 'landscape', true);
+  assert.equal(btn.syncOrientationSize, true);
+  assert.deepEqual(resolveButtonGeometryForOrientation(btn, 'landscape'), {
+    xPct: 9,
+    yPct: 76,
+    width: 50,
+    height: 42,
+    hasExplicitLayout: true,
+  });
+  assert.deepEqual(resolveButtonGeometryForOrientation(btn, 'portrait'), {
+    xPct: 12,
+    yPct: 79,
+    width: 50,
+    height: 42,
+    hasExplicitLayout: true,
+  });
+
+  // Resizing in portrait propagates width/height to landscape without changing landscape position
+  applyOrientationLayoutToButton(btn, 'portrait', { width: 64, height: 48 });
+  assert.deepEqual(resolveButtonGeometryForOrientation(btn, 'portrait'), {
+    xPct: 12,
+    yPct: 79,
+    width: 64,
+    height: 48,
+    hasExplicitLayout: true,
+  });
+  assert.deepEqual(resolveButtonGeometryForOrientation(btn, 'landscape'), {
+    xPct: 9,
+    yPct: 76,
+    width: 64,
+    height: 48,
+    hasExplicitLayout: true,
+  });
+
+  // Moving in portrait keeps landscape coordinates untouched
+  applyOrientationLayoutToButton(btn, 'portrait', { xPct: 22, yPct: 82 });
+  assert.equal(resolveButtonGeometryForOrientation(btn, 'portrait').xPct, 22);
+  assert.equal(resolveButtonGeometryForOrientation(btn, 'landscape').xPct, 9);
+
+  // Disabling restores independent sizing for subsequent edits
+  setButtonSyncOrientationSize(btn, 'portrait', false);
+  assert.equal(btn.syncOrientationSize, false);
+  applyOrientationLayoutToButton(btn, 'portrait', { width: 70, height: 50 });
+  assert.equal(resolveButtonGeometryForOrientation(btn, 'portrait').width, 70);
+  assert.equal(resolveButtonGeometryForOrientation(btn, 'landscape').width, 64);
+});
+
+test('resolveNonOverlappingLayout preserves exact width/height for syncOrientationSize buttons when packing', () => {
+  // Pack 12 buttons on a narrow portrait viewport where non-synced buttons may compact-scale
+  const buttons = Array.from({ length: 12 }, (_, i) => ({
+    id: `b${i}`,
+    xPct: 50,
+    yPct: 80,
+    width: 60,
+    height: 44,
+    syncOrientationSize: i === 0,
+  }));
+
+  const resolved = resolveNonOverlappingLayout(buttons, {
+    viewportW: 360,
+    viewportH: 640,
+    orientation: 'portrait',
+    forceArrange: true,
+  });
+  const synced = resolved.find((item) => item.id === 'b0');
+  assert.ok(synced);
+  assert.equal(synced.width, 60);
+  assert.equal(synced.height, 44);
 });
 
 test('FAB orientation resolution, mutation, and Safe Area inset styles work across orientations', () => {
@@ -615,4 +708,48 @@ test('computeSwitcherBarPlacement docks tightly beside right/left trigger button
   assert.equal(topCentered.side, 'top');
   assert.equal(topCentered.x, Math.round((1280 - 238) / 2));
   assert.ok(topCentered.y >= 40 && topCentered.y <= 80);
+});
+
+test('multi-dock free drag, edge snap, inward tray placement, and button grouping', () => {
+  assert.deepEqual(clampDockPosition(-5, 99), { xPct: 1, yPct: 90 });
+  assert.deepEqual(clampDockPosition(52.34, 48.66), { xPct: 52.3, yPct: 48.7 });
+
+  assert.equal(resolveDockVisualEdge(2), 'left');
+  assert.equal(resolveDockVisualEdge(98), 'right');
+  assert.equal(resolveDockVisualEdge(50), 'float');
+
+  // Dragging to middle floats freely; dragging near left/right edge magnetically snaps
+  const floated = computeDraggedDockPosition(98, 50, -640, 72, 1280, 720);
+  assert.equal(resolveDockVisualEdge(floated.xPct), 'float');
+  assert.equal(floated.yPct, 60);
+
+  const snappedLeft = computeDraggedDockPosition(50, 50, -630, 0, 1280, 720);
+  assert.equal(snappedLeft.xPct, 2);
+
+  assert.equal(computeDockAutoColumns(2, 1280), 2);
+  assert.equal(computeDockAutoColumns(5, 1280), 5);
+  assert.equal(computeDockAutoColumns(6, 1280), 4);
+  assert.equal(computeDockAutoColumns(10, 1280), 5);
+  assert.equal(computeDockAutoColumns(10, 390), 3);
+
+  const rightTray = computeDockTrayPlacement({ dockX: 98, dockY: 50, buttonCount: 5, viewportW: 1280, viewportH: 720 });
+  assert.equal(rightTray.side, 'left');
+  assert.ok(rightTray.x > 800 && rightTray.x < 1200);
+
+  const leftTray = computeDockTrayPlacement({ dockX: 2, dockY: 50, buttonCount: 5, viewportW: 1280, viewportH: 720 });
+  assert.equal(leftTray.side, 'right');
+  assert.ok(leftTray.x >= 10 && leftTray.x < 120);
+
+  const grouped = groupProfileButtonsByDock({
+    docks: [{ id: 'd1' }, { id: 'd2' }],
+    buttons: [
+      { id: 'p1', dockId: null },
+      { id: 'b1', dockId: 'd1' },
+      { id: 'b2', dockId: 'd2' },
+      { id: 'orphan', dockId: 'missing' },
+    ],
+  });
+  assert.deepEqual(grouped.pinned.map((b) => b.id), ['p1', 'orphan']);
+  assert.deepEqual(grouped.byDock.get('d1').map((b) => b.id), ['b1']);
+  assert.deepEqual(grouped.byDock.get('d2').map((b) => b.id), ['b2']);
 });

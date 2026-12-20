@@ -315,176 +315,6 @@ namespace webrtc {
     return units;
   }
 
-  namespace {
-    [[nodiscard]] std::size_t count_annexb_nal_rtp_packets(
-      std::size_t nal_size,
-      std::size_t max_frag,
-      std::size_t nal_hdr_bytes,
-      std::size_t fu_hdr_bytes
-    ) noexcept {
-      if (nal_size == 0) {
-        return 0;
-      }
-      if (nal_size <= max_frag) {
-        return 1;
-      }
-      const double fragments_count = std::ceil(static_cast<double>(nal_size) / static_cast<double>(max_frag));
-      const auto frag_max = static_cast<std::size_t>(
-        static_cast<std::uint16_t>(static_cast<int>(std::ceil(static_cast<double>(nal_size) / fragments_count)))
-      );
-      const std::size_t frag_payload_max = (frag_max > fu_hdr_bytes) ? (frag_max - fu_hdr_bytes) : 1;
-      const std::size_t payload_size = (nal_size > nal_hdr_bytes) ? (nal_size - nal_hdr_bytes) : 0;
-      if (payload_size == 0) {
-        return 1;
-      }
-      return (payload_size + frag_payload_max - 1) / frag_payload_max;
-    }
-
-    [[nodiscard]] std::size_t count_av1_rtp_packets(
-      const std::uint8_t *data,
-      std::size_t size,
-      std::size_t max_frag
-    ) noexcept {
-      constexpr std::size_t kPayloadHeaderSize = 1;
-      constexpr std::size_t kObuHeaderSize = 1;
-      constexpr std::size_t kOneByteLeb128Size = 1;
-      constexpr std::uint8_t kObuHasExtensionMask = 0x04u;
-      constexpr std::uint8_t kObuHasSizeMask = 0x02u;
-      constexpr std::uint8_t kObuTypeMask = 0x78u;
-      constexpr std::uint8_t kObuTypeSequenceHeader = 1u;
-
-      std::size_t index = 0;
-      if (size > 2 && data[0] == 0x12u && data[1] == 0x00u) {
-        index = 2;
-      }
-
-      std::size_t total_packets = 0;
-      std::size_t cached_seq_hdr_size = 0;
-      bool parsed_any_obu = false;
-
-      while (index < size) {
-        const std::uint8_t header0 = data[index];
-        if ((header0 & kObuHasSizeMask) == 0) {
-          break;
-        }
-        const bool has_ext = (header0 & kObuHasExtensionMask) != 0;
-        const std::size_t hdr_size = kObuHeaderSize + (has_ext ? 1u : 0u);
-        if (index + hdr_size > size) {
-          break;
-        }
-        const std::size_t leb_start = index + hdr_size;
-        std::uint64_t obu_len = 0;
-        std::size_t leb_size = 0;
-        bool leb_ok = false;
-        while (leb_size < 8 && (leb_start + leb_size) < size) {
-          const std::uint8_t b = data[leb_start + leb_size];
-          obu_len |= static_cast<std::uint64_t>(b & 0x7Fu) << (leb_size * 7u);
-          ++leb_size;
-          if ((b & 0x80u) == 0) {
-            leb_ok = true;
-            break;
-          }
-        }
-        if (!leb_ok) {
-          break;
-        }
-        const std::size_t payload_start = leb_start + leb_size;
-        const std::size_t avail_payload = (payload_start <= size) ? (size - payload_start) : 0;
-        const std::size_t clipped_payload = (obu_len <= avail_payload) ? static_cast<std::size_t>(obu_len) : 0;
-        const std::size_t obu_size = hdr_size + clipped_payload;
-        parsed_any_obu = true;
-
-        const std::uint8_t obu_type = static_cast<std::uint8_t>((header0 & kObuTypeMask) >> 3u);
-        if (obu_type == kObuTypeSequenceHeader &&
-            obu_size + kPayloadHeaderSize + kOneByteLeb128Size < max_frag) {
-          cached_seq_hdr_size = obu_size;
-        } else {
-          if (obu_type == kObuTypeSequenceHeader) {
-            cached_seq_hdr_size = 0;
-          }
-          std::size_t remaining = obu_size;
-          while (remaining > 0) {
-            std::size_t metadata_size = kPayloadHeaderSize;
-            if (cached_seq_hdr_size > 0) {
-              metadata_size += kOneByteLeb128Size + cached_seq_hdr_size;
-              cached_seq_hdr_size = 0;
-            }
-            const std::size_t payload_cap = (max_frag > metadata_size) ? (max_frag - metadata_size) : 1;
-            const std::size_t take = std::min(remaining, payload_cap);
-            remaining -= take;
-            ++total_packets;
-          }
-        }
-
-        if (obu_len > size - payload_start) {
-          break;
-        }
-        index = payload_start + static_cast<std::size_t>(obu_len);
-      }
-
-      if (!parsed_any_obu || total_packets == 0) {
-        const std::size_t eff = (max_frag > kPayloadHeaderSize) ? (max_frag - kPayloadHeaderSize) : 1;
-        return std::max<std::size_t>(1, (size + eff - 1) / eff);
-      }
-      return total_packets;
-    }
-  }  // namespace
-
-  std::size_t count_video_rtp_packets(
-    video_codec_e codec,
-    const std::uint8_t *data,
-    std::size_t size,
-    int packetsize
-  ) noexcept {
-    if (!data || size == 0) {
-      return 0;
-    }
-    const std::size_t max_frag = static_cast<std::size_t>(std::clamp(packetsize, 512, 1200));
-
-    if (codec == video_codec_e::av1) {
-      return count_av1_rtp_packets(data, size, max_frag);
-    }
-
-    const std::size_t nal_hdr_bytes = (codec == video_codec_e::hevc) ? 2u : 1u;
-    const std::size_t fu_hdr_bytes = (codec == video_codec_e::hevc) ? 3u : 2u;
-
-    auto find_start_code = [&](std::size_t from, std::size_t &code_len) noexcept -> std::size_t {
-      for (std::size_t i = from; i + 2 < size; ++i) {
-        if (data[i] == 0x00 && data[i + 1] == 0x00) {
-          if (data[i + 2] == 0x01) {
-            code_len = 3u;
-            return i;
-          }
-          if (i + 3 < size && data[i + 2] == 0x00 && data[i + 3] == 0x01) {
-            code_len = 4u;
-            return i;
-          }
-        }
-      }
-      code_len = 0u;
-      return size;
-    };
-
-    std::size_t total_packets = 0;
-    std::size_t cur_code_len = 0u;
-    std::size_t pos = find_start_code(0u, cur_code_len);
-    if (pos >= size) {
-      // Fallback for raw single-NAL buffers without Annex-B start codes.
-      return count_annexb_nal_rtp_packets(size, max_frag, nal_hdr_bytes, fu_hdr_bytes);
-    }
-    while (pos < size) {
-      const std::size_t nal_start = pos + cur_code_len;
-      std::size_t next_code_len = 0u;
-      const std::size_t next_pos = find_start_code(nal_start, next_code_len);
-      if (next_pos > nal_start) {
-        total_packets += count_annexb_nal_rtp_packets(next_pos - nal_start, max_frag, nal_hdr_bytes, fu_hdr_bytes);
-      }
-      pos = next_pos;
-      cur_code_len = next_code_len;
-    }
-    return std::max<std::size_t>(1, total_packets);
-  }
-
   oversized_idr_action_t oversized_idr_guard_t::on_frame(
     bool is_idr,
     std::size_t exact_packets,
@@ -720,15 +550,23 @@ namespace webrtc {
   bool stamp_color_space_extension(
     std::vector<std::byte> &rtp_packet,
     std::uint8_t ext_id,
-    bool full_range
+    const rtp_color_space_t &color_space
   ) {
     const std::array<std::byte, 4> payload {
-      std::byte {1},  // BT.709 primaries
-      std::byte {1},  // BT.709 transfer
-      std::byte {1},  // BT.709 matrix
-      static_cast<std::byte>((full_range ? 2u : 1u) << 4),  // RangeID (2=Full, 1=Limited), chroma siting 0/0
+      static_cast<std::byte>(color_space.primaries),
+      static_cast<std::byte>(color_space.transfer),
+      static_cast<std::byte>(color_space.matrix),
+      static_cast<std::byte>((color_space.full_range ? 2u : 1u) << 4),  // RangeID (2=Full, 1=Limited), chroma siting 0/0
     };
     return stamp_one_byte_rtp_extension(rtp_packet, ext_id, payload.data(), payload.size());
+  }
+
+  bool stamp_color_space_extension(
+    std::vector<std::byte> &rtp_packet,
+    std::uint8_t ext_id,
+    bool full_range
+  ) {
+    return stamp_color_space_extension(rtp_packet, ext_id, rtp_color_space_t {1, 1, 1, full_range});
   }
 
   double fast_abr_tracker_t::rr_fraction_loss_pct(std::uint8_t fraction_lost) noexcept {
@@ -853,14 +691,153 @@ namespace webrtc {
 
   void rtx_cache_t::store(
     std::uint16_t orig_seq,
-    std::vector<std::byte> rtp_packet,
-    [[maybe_unused]] std::chrono::steady_clock::time_point now
+    const std::vector<std::byte> &rtp_packet
   ) {
+    if (!accepting_) {
+      return;
+    }
     auto &slot = slots_[orig_seq % capacity_];
     slot.seq = orig_seq;
+    slot.generation = generation_;
+    slot.packet.assign(rtp_packet.begin(), rtp_packet.end());
+    slot.last_retransmit = {};
+    slot.valid = true;
+    slot.reserved = false;
+  }
+
+  void rtx_cache_t::store(
+    std::uint16_t orig_seq,
+    std::vector<std::byte> &&rtp_packet
+  ) {
+    if (!accepting_) {
+      return;
+    }
+    auto &slot = slots_[orig_seq % capacity_];
+    slot.seq = orig_seq;
+    slot.generation = generation_;
     slot.packet = std::move(rtp_packet);
     slot.last_retransmit = {};
     slot.valid = true;
+    slot.reserved = false;
+  }
+
+  void rtx_cache_t::store(
+    std::uint16_t orig_seq,
+    std::vector<std::byte> rtp_packet,
+    [[maybe_unused]] std::chrono::steady_clock::time_point now
+  ) {
+    store(orig_seq, std::move(rtp_packet));
+  }
+
+  void rtx_cache_t::reset_queue(bool accepting) {
+    ++generation_;
+    accepting_ = accepting;
+    nacks_dropped.fetch_add(requests_.size(), std::memory_order_relaxed);
+    requests_.clear();
+    queued_bytes_ = 0;
+    pending_nacks_.store(false, std::memory_order_relaxed);
+  }
+
+  void rtx_cache_t::pop_nack() {
+    queued_bytes_ -= requests_.front().bytes;
+    requests_.pop_front();
+    pending_nacks_.store(!requests_.empty(), std::memory_order_relaxed);
+  }
+
+  void rtx_cache_t::expire_nacks(time_point now, std::chrono::milliseconds queue_budget) {
+    while (!requests_.empty() && now - requests_.front().at >= queue_budget) {
+      const auto seq = requests_.front().seq;
+      auto &slot = slots_[seq % capacity_];
+      if (slot.valid && slot.seq == seq) {
+        slot.reserved = false;
+      }
+      pop_nack();
+      nacks_dropped.fetch_add(1, std::memory_order_relaxed);
+    }
+  }
+
+  rtx_cache_t::enqueue_result_e rtx_cache_t::enqueue_nack(
+    std::uint16_t seq,
+    std::uint64_t rate_bps,
+    time_point now,
+    std::size_t max_queued_packets,
+    std::chrono::milliseconds queue_budget
+  ) {
+    expire_nacks(now, queue_budget);
+    auto &slot = slots_[seq % capacity_];
+    if (!accepting_ || (slot.valid && slot.seq == seq && slot.generation != 0 && slot.generation != generation_)) {
+      nacks_dropped.fetch_add(1, std::memory_order_relaxed);
+      return enqueue_result_e::dropped;
+    }
+    if (!slot.valid || slot.seq != seq || slot.generation == 0) {
+      return enqueue_result_e::miss;
+    }
+    if (slot.reserved || (slot.last_retransmit != time_point {} && (now - slot.last_retransmit) < cooldown_)) {
+      nacks_duplicate.fetch_add(1, std::memory_order_relaxed);
+      return enqueue_result_e::duplicate;
+    }
+    const std::size_t pkt_bytes = slot.packet.size() + 2u;  // RFC 4588 OSN
+    const std::size_t next_bytes = queued_bytes_ + pkt_bytes;
+    const auto wire_ns = (rate_bps > 0) ?
+                           static_cast<std::int64_t>((static_cast<std::uint64_t>(next_bytes) * 8'000'000'000ULL + rate_bps - 1ULL) / rate_bps) :
+                           std::int64_t {0};
+    const auto budget_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(queue_budget).count();
+    if (requests_.size() >= max_queued_packets || wire_ns > budget_ns) {
+      nacks_dropped.fetch_add(1, std::memory_order_relaxed);
+      return enqueue_result_e::dropped;
+    }
+    slot.reserved = true;
+    requests_.push_back(request_t {seq, pkt_bytes, now});
+    queued_bytes_ = next_bytes;
+    pending_nacks_.store(true, std::memory_order_relaxed);
+    nacks_queued.fetch_add(1, std::memory_order_relaxed);
+    return enqueue_result_e::queued;
+  }
+
+  std::optional<rtx_cache_t::queued_packet_t> rtx_cache_t::take_nack(
+    time_point now,
+    bool encapsulate,
+    std::uint8_t pt,
+    std::uint32_t ssrc,
+    std::uint16_t &rtx_seq,
+    std::chrono::milliseconds queue_budget
+  ) {
+    expire_nacks(now, queue_budget);
+    while (!requests_.empty()) {
+      const auto seq = requests_.front().seq;
+      pop_nack();
+      auto &slot = slots_[seq % capacity_];
+      if (!slot.valid || slot.seq != seq || slot.generation != generation_) {
+        nacks_dropped.fetch_add(1, std::memory_order_relaxed);
+        continue;
+      }
+      if (!encapsulate) {
+        return queued_packet_t {seq, generation_, slot.packet};
+      }
+      auto data = encapsulate_rfc4588(slot.packet, pt, ssrc, rtx_seq);
+      if (data) {
+        ++rtx_seq;
+        return queued_packet_t {seq, generation_, std::move(*data)};
+      }
+      slot.reserved = false;
+      nacks_dropped.fetch_add(1, std::memory_order_relaxed);
+    }
+    return std::nullopt;
+  }
+
+  void rtx_cache_t::finish_nack(const queued_packet_t &packet, bool sent, time_point now) {
+    auto &slot = slots_[packet.seq % capacity_];
+    if (slot.valid && slot.seq == packet.seq && slot.generation == packet.generation) {
+      slot.reserved = false;
+      if (sent) {
+        slot.last_retransmit = now;
+      }
+    }
+  }
+
+  std::size_t rtx_cache_t::nack_chunk_budget(std::uint64_t rate_bps, std::size_t target_chunk_bytes) noexcept {
+    // One 2ms turn, rounded up to a whole packet by the sender.
+    return std::min<std::size_t>(target_chunk_bytes, static_cast<std::size_t>(rate_bps * 2ULL / 8000ULL));
   }
 
   std::optional<std::vector<std::byte>> rtx_cache_t::encapsulate_rfc4588(
@@ -953,8 +930,8 @@ namespace webrtc {
       rtc::RtpPacketizer::VideoClockRate
     );
     out.config->playoutDelayId = cfg.playout_delay_ext_id;
-    out.config->playoutDelayMin = 0;
-    out.config->playoutDelayMax = 0;  // min=0/max=0 enables Chromium zero-latency render path
+    out.config->playoutDelayMin = std::min<std::uint16_t>(cfg.playout_delay_min_10ms, 4095u);
+    out.config->playoutDelayMax = std::min<std::uint16_t>(cfg.playout_delay_max_10ms, 4095u);
     if (cfg.mid_ext_id > 0 && !cfg.mid.empty() && cfg.mid.size() <= 16) {
       out.config->midId = cfg.mid_ext_id;
       out.config->mid = cfg.mid;
@@ -989,20 +966,32 @@ namespace webrtc {
     rtc::RtpPacketizer &packetizer,
     std::uint8_t payload_type,
     std::uint32_t rtp_timestamp,
-    const std::uint8_t *data,
-    std::size_t size
+    rtc::message_ptr frame_msg
   ) {
     rtc::message_vector packets;
-    if (!data || size == 0) {
+    if (!frame_msg || frame_msg->empty()) {
       return packets;
     }
-    auto frame_msg = rtc::make_message(size);
-    std::memcpy(frame_msg->data(), data, size);
     frame_msg->frameInfo = std::make_shared<rtc::FrameInfo>(rtp_timestamp);
     frame_msg->frameInfo->payloadType = payload_type;
     packets.push_back(std::move(frame_msg));
     packetizer.outgoing(packets, [](rtc::message_ptr) {});
     return packets;
+  }
+
+  rtc::message_vector packetize_video_frame(
+    rtc::RtpPacketizer &packetizer,
+    std::uint8_t payload_type,
+    std::uint32_t rtp_timestamp,
+    const std::uint8_t *data,
+    std::size_t size
+  ) {
+    if (!data || size == 0) {
+      return {};
+    }
+    auto frame_msg = rtc::make_message(size);
+    std::memcpy(frame_msg->data(), data, size);
+    return packetize_video_frame(packetizer, payload_type, rtp_timestamp, std::move(frame_msg));
   }
 
   video_rtcp_handler_t::video_rtcp_handler_t(

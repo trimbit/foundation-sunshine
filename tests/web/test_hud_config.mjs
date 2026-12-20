@@ -17,10 +17,8 @@ import {
   PANEL_OPACITY_MIN,
   PLAY_ACCENT_THEMES,
   applyHudPreset,
-  buildHudStatReserves,
   buildPlayThemeVars,
   createDefaultHudConfig,
-  createHudStatWidthState,
   formatHudStats,
   getHudEdgeMode,
   hasAnyVisibleStat,
@@ -31,7 +29,6 @@ import {
   resolveAccentHex,
   saveHudConfig,
   setHudEdgeMode,
-  updateHudStatWidthState,
 } from '../../src_assets/common/play/src/hud_config.js';
 
 function createMemoryStorage() {
@@ -48,11 +45,12 @@ test('default config includes all stats, buttons, and theme defaults', () => {
   assert.equal(cfg.scale, 1.0);
   assert.equal(cfg.opacity, 0.95);
   assert.equal(cfg.panelOpacity, 0.82);
-  assert.equal(cfg.panelBlur, 16);
+  assert.equal(cfg.panelBlur, 0);
   assert.equal(cfg.accentTheme, 'violet');
   assert.equal(cfg.customAccent, '#7c5cff');
   assert.equal(cfg.hoverOpaque, true);
-  assert.equal(cfg.backdropBlur, false);
+  assert.equal('backdropBlur' in cfg, false);
+  assert.equal(cfg.edgeMode, 'icon');
   assert.equal(cfg.showGrip, true);
   assert.equal(cfg.showStatusDot, true);
   assert.equal(cfg.showBitrateTarget, true);
@@ -70,7 +68,6 @@ test('normalizeHudConfig clamps numeric fields, validates accent hex, deduplicat
     accentTheme: 'custom',
     customAccent: '#14B8A6',
     hoverOpaque: false,
-    backdropBlur: false,
     showGrip: false,
     stats: { fps: false, unknownStat: true },
     buttonOrder: ['disconnect', 'fullscreen', 'disconnect', 'nonexistent'],
@@ -83,7 +80,10 @@ test('normalizeHudConfig clamps numeric fields, validates accent hex, deduplicat
   assert.equal(normalized.accentTheme, 'custom');
   assert.equal(normalized.customAccent, '#14b8a6');
   assert.equal(normalized.hoverOpaque, false);
-  assert.equal(normalized.backdropBlur, false);
+  assert.equal('backdropBlur' in normalized, false);
+  // Legacy backdropBlur migration: false -> panelBlur 0, true without panelBlur -> 16
+  assert.equal(normalizeHudConfig({ backdropBlur: false, panelBlur: 20 }).panelBlur, 0);
+  assert.equal(normalizeHudConfig({ backdropBlur: true }).panelBlur, 16);
   assert.equal(normalized.showGrip, false);
   assert.equal(normalized.stats.fps, false);
   assert.equal(normalized.stats.rtt, true);
@@ -157,9 +157,8 @@ test('resolveAccentHex and buildPlayThemeVars guard against NaN and invalid CSS 
   assert.equal(lightAccentVars['--play-accent-fg'], '#111216');
 });
 
-test('applyHudPreset preserves reactivity references and respects includeTheme for backdropBlur', () => {
+test('applyHudPreset preserves reactivity references and respects includeTheme for panelBlur', () => {
   const cfg = createDefaultHudConfig();
-  cfg.backdropBlur = true;
   cfg.panelOpacity = 0.5;
   cfg.panelBlur = 8;
   cfg.accentTheme = 'rose';
@@ -173,8 +172,7 @@ test('applyHudPreset preserves reactivity references and respects includeTheme f
     assert.equal(cfg.stats, statsRef);
     assert.equal(cfg.visibleButtons, buttonsRef);
     assert.equal(cfg.buttonOrder.length, HUD_BUTTON_ITEMS.length);
-    // includeTheme=false must preserve user's visual theme settings including backdropBlur
-    assert.equal(cfg.backdropBlur, true);
+    // includeTheme=false must preserve user's visual theme settings including panelBlur
     assert.equal(cfg.panelOpacity, 0.5);
     assert.equal(cfg.panelBlur, 8);
     assert.equal(cfg.accentTheme, 'rose');
@@ -184,9 +182,9 @@ test('applyHudPreset preserves reactivity references and respects includeTheme f
   assert.equal(hasAnyVisibleStat(cfg), false);
 
   assert.equal(applyHudPreset(cfg, 'full', { includeTheme: true }), true);
-  assert.equal(cfg.backdropBlur, false);
   assert.equal(cfg.panelOpacity, 0.82);
-  assert.equal(cfg.panelBlur, 16);
+  assert.equal(cfg.panelBlur, 0);
+  assert.equal('backdropBlur' in cfg, false);
   assert.equal(cfg.accentTheme, 'violet');
 
   assert.equal(applyHudPreset(cfg, 'unknown_preset'), false);
@@ -235,99 +233,20 @@ test('persistence round-trip and corrupt localStorage recovery', () => {
   assert.deepEqual(recovered, createDefaultHudConfig());
 });
 
-test('HUD stat width reserves prevent jitter across digit transitions and ratchet monotonically', () => {
-  const widthState = createHudStatWidthState();
-
-  // Normal LAN/Wi-Fi fluctuations between 1-digit and 2/3-digit values keep identical reserves
-  const lowSample = formatHudStats(
-    { fps: 9, bitrateMbps: 0.4, rttMs: 2.3, decodeMs: 1.5, lossPct: 0.0 },
-    8
-  );
-  updateHudStatWidthState(widthState, lowSample, { configuredBitrateMbps: 20, liveBitrateMbps: 8 });
-  const reservesLow = buildHudStatReserves(widthState, {
-    configuredBitrateMbps: 20,
-    liveBitrateMbps: 8,
-  });
-
-  const midSample = formatHudStats(
-    { fps: 120, bitrateMbps: 24.8, rttMs: 18.7, decodeMs: 14.2, lossPct: 12.5 },
+test('formatHudStats formats normal, boundary, and non-finite stat samples cleanly', () => {
+  const sample = formatHudStats(
+    { fps: 120, bitrateMbps: 24.8, rttMs: 99.6, decodeMs: 14.2, lossPct: 12.5 },
     20
   );
-  updateHudStatWidthState(widthState, midSample, { configuredBitrateMbps: 20, liveBitrateMbps: 20 });
-  const reservesMid = buildHudStatReserves(widthState, {
-    configuredBitrateMbps: 20,
-    liveBitrateMbps: 20,
+  assert.deepEqual(sample, {
+    fps: '120',
+    bitrate: '24.8',
+    bitrateTarget: '20',
+    rttCompact: '100',
+    rttExpanded: '99.6',
+    decode: '14.2',
+    loss: '12.5',
   });
-
-  assert.deepEqual(reservesLow, {
-    fps: '888',
-    bitrate: '88.8',
-    bitrateTarget: '88',
-    rttCompact: '88',
-    rttExpanded: '88.8',
-    decode: '88.8',
-    loss: '88.8',
-  });
-  assert.deepEqual(reservesMid, reservesLow);
-
-  // Rounding boundary (99.6 -> "100" in compact RTT) expands RTT once and latches
-  const rttBoundary = formatHudStats(
-    { fps: 60, bitrateMbps: 15.0, rttMs: 99.6, decodeMs: 2.0, lossPct: 0.0 },
-    20
-  );
-  assert.equal(rttBoundary.rttCompact, '100');
-  updateHudStatWidthState(widthState, rttBoundary, { configuredBitrateMbps: 20, liveBitrateMbps: 20 });
-  assert.equal(
-    buildHudStatReserves(widthState, { configuredBitrateMbps: 20, liveBitrateMbps: 20 }).rttCompact,
-    '888'
-  );
-  assert.equal(
-    buildHudStatReserves(widthState, { configuredBitrateMbps: 20, liveBitrateMbps: 20 }).rttExpanded,
-    '888.8'
-  );
-
-  // Dropping back below 100ms does NOT shrink the slot (no oscillation at 95 <-> 105 ms)
-  const rttBackDown = formatHudStats(
-    { fps: 60, bitrateMbps: 15.0, rttMs: 82.4, decodeMs: 2.0, lossPct: 0.0 },
-    20
-  );
-  updateHudStatWidthState(widthState, rttBackDown, { configuredBitrateMbps: 20, liveBitrateMbps: 20 });
-  assert.equal(
-    buildHudStatReserves(widthState, { configuredBitrateMbps: 20, liveBitrateMbps: 20 }).rttExpanded,
-    '888.8'
-  );
-});
-
-test('HUD stat reserves handle high bitrate configs, extreme spikes, and non-finite inputs', () => {
-  const highBitrateState = createHudStatWidthState();
-  const initialHighReserves = buildHudStatReserves(highBitrateState, {
-    configuredBitrateMbps: 120,
-    liveBitrateMbps: 120,
-  });
-  assert.equal(initialHighReserves.bitrate, '888.8');
-  assert.equal(initialHighReserves.bitrateTarget, '888');
-
-  // Extreme bogus spike is capped so the bar never permanently blows up
-  const glitchSample = formatHudStats(
-    { fps: 99999, bitrateMbps: 99999.9, rttMs: 99999.9, decodeMs: 99999.9, lossPct: 99999.9 },
-    99999
-  );
-  updateHudStatWidthState(highBitrateState, glitchSample, {
-    configuredBitrateMbps: 120,
-    liveBitrateMbps: 99999,
-  });
-  assert.deepEqual(
-    buildHudStatReserves(highBitrateState, { configuredBitrateMbps: 120, liveBitrateMbps: 120 }),
-    {
-      fps: '8888',
-      bitrate: '8888.8',
-      bitrateTarget: '888',
-      rttCompact: '8888',
-      rttExpanded: '8888.8',
-      decode: '888.8',
-      loss: '888.8',
-    }
-  );
 
   // Non-finite values format safely to zero
   assert.deepEqual(
@@ -435,4 +354,23 @@ test('autoHideSec, edgeDockIcon, edgeAutoHide, touch defaults, mobile preset, an
   assert.equal(moveHudButtonToIndex(orderCfg, 'disconnect', 999), true);
   assert.equal(orderCfg.buttonOrder[lastIdx], 'disconnect');
   assert.equal(moveHudButtonToIndex(orderCfg, 'nonexistent', 2), false);
+
+  // Lock position and objective perf overlay mode normalize cleanly
+  const defCfg = createDefaultHudConfig();
+  assert.equal(defCfg.lockPosition, false);
+  assert.equal(defCfg.perfOverlayMode, 'graph');
+
+  const normPerf = normalizeHudConfig({
+    lockPosition: true,
+    perfOverlayMode: 'detail',
+  });
+  assert.equal(normPerf.lockPosition, true);
+  assert.equal(normPerf.perfOverlayMode, 'detail');
+
+  const normInvalidPerf = normalizeHudConfig({
+    lockPosition: 'yes',
+    perfOverlayMode: 'bogus',
+  });
+  assert.equal(normInvalidPerf.lockPosition, false);
+  assert.equal(normInvalidPerf.perfOverlayMode, 'graph');
 });

@@ -2,6 +2,7 @@
   <!-- Collapsible & freely movable top HUD pill (expanded / compact / icon-only + edge-dock + edge auto-hide) -->
   <div
     ref="hudRef"
+    data-play-ui-surface="hud"
     class="play-hud-wrapper"
     :class="[
       {
@@ -100,10 +101,12 @@
       <span
         v-if="hudConfig.showGrip"
         class="play-hud-grip"
-        :title="$t('play.drag_hud_hint')"
-        @dblclick.stop="emit('reset-hud-position')"
+        :class="{ 'play-hud-grip-locked': hudConfig.lockPosition }"
+        :title="hudConfig.lockPosition ? $t('play.hud_lock_position') : $t('play.drag_hud_hint')"
+        @dblclick.stop="!hudConfig.lockPosition && emit('reset-hud-position')"
       >
-        <GripVertical :size="13" />
+        <Lock v-if="hudConfig.lockPosition" :size="11" />
+        <GripVertical v-else :size="13" />
       </span>
       <span v-if="hudConfig.showStatusDot" class="play-status-dot" :class="connectionDotClass"></span>
 
@@ -119,34 +122,15 @@
         @keydown.enter.prevent="togglePopover('stream', $event.currentTarget)"
         @keydown.space.prevent="togglePopover('stream', $event.currentTarget)"
       >
-        <span v-if="hudConfig.stats.codec && negotiated?.codec" class="play-hud-codec">{{ negotiated.codec.toUpperCase() }}</span>
+        <span v-if="hudConfig.stats.codec && codecBadgeLabel" class="play-hud-codec">{{ codecBadgeLabel }}</span>
         <span v-if="hudConfig.stats.resolution && hudResolutionLabel" class="play-hud-stat-mini">{{ hudResolutionLabel }}</span>
-        <span v-if="hudConfig.stats.fps" class="play-hud-stat-mini play-hud-stat-slot">
-          <span class="play-hud-stat-ghost" aria-hidden="true">{{ hudStatReserves.fps }} fps</span>
-          <span>{{ formattedStats.fps }} fps</span>
+        <span v-if="hudConfig.stats.fps" class="play-hud-stat-mini play-hud-stat-fps">{{ formattedStats.fps }} fps</span>
+        <span v-if="hudConfig.stats.bitrate" class="play-hud-stat-mini play-hud-stat-bitrate">
+          {{ formattedStats.bitrate }}<span v-if="hudConfig.showBitrateTarget" class="play-hud-target" :class="{ 'play-hud-target-pulse': abrPulse }">/{{ formattedStats.bitrateTarget }}</span> Mbps
         </span>
-        <span v-if="hudConfig.stats.bitrate" class="play-hud-stat-mini play-hud-stat-slot">
-          <span class="play-hud-stat-ghost" aria-hidden="true">{{ hudStatReserves.bitrate }}<span v-if="hudConfig.showBitrateTarget" class="play-hud-target">/{{ hudStatReserves.bitrateTarget }}</span> Mbps</span>
-          <span>{{ formattedStats.bitrate }}<span v-if="hudConfig.showBitrateTarget" class="play-hud-target" :class="{ 'play-hud-target-pulse': abrPulse }">/{{ formattedStats.bitrateTarget }}</span> Mbps</span>
-        </span>
-        <span v-if="hudConfig.stats.rtt" class="play-hud-stat-mini play-hud-stat-slot">
-          <span class="play-hud-stat-ghost" aria-hidden="true">{{ hudStatReserves.rttCompact }} ms</span>
-          <span>{{ formattedStats.rttCompact }} ms</span>
-        </span>
-        <span v-if="hudConfig.stats.decode" class="play-hud-stat-mini play-hud-stat-prefixed">
-          <span>dec</span>
-          <span class="play-hud-stat-slot">
-            <span class="play-hud-stat-ghost" aria-hidden="true">{{ hudStatReserves.decode }} ms</span>
-            <span>{{ formattedStats.decode }} ms</span>
-          </span>
-        </span>
-        <span v-if="hudConfig.stats.loss" class="play-hud-stat-mini play-hud-stat-prefixed">
-          <span>loss</span>
-          <span class="play-hud-stat-slot">
-            <span class="play-hud-stat-ghost" aria-hidden="true">{{ hudStatReserves.loss }}%</span>
-            <span>{{ formattedStats.loss }}%</span>
-          </span>
-        </span>
+        <span v-if="hudConfig.stats.rtt" class="play-hud-stat-mini play-hud-stat-rtt">{{ formattedStats.rttCompact }} ms</span>
+        <span v-if="hudConfig.stats.decode" class="play-hud-stat-mini play-hud-stat-decode">dec {{ formattedStats.decode }} ms</span>
+        <span v-if="hudConfig.stats.loss" class="play-hud-stat-mini play-hud-stat-loss">loss {{ formattedStats.loss }}%</span>
       </div>
 
       <button
@@ -157,6 +141,17 @@
         :title="$t('play.reset_zoom')"
       >
         {{ viewportScale.toFixed(1) }}×↺
+      </button>
+      <button
+        v-if="hudConfig.visibleButtons.customButtons"
+        type="button"
+        class="play-hud-btn"
+        :class="{ active: customButtonsEnabled && hasAnyOpenCustomDock }"
+        @click="onCompactCustomButtonsClick($event.currentTarget)"
+        :title="$t('play.custom_side_toggle_hint')"
+      >
+        <PanelRight v-if="customButtonsEnabled" :size="14" />
+        <LayoutGrid v-else :size="14" />
       </button>
       <button
         v-if="hudConfig.visibleButtons.softKeyboard"
@@ -213,10 +208,12 @@
       <span
         v-if="hudConfig.showGrip"
         class="play-hud-grip"
-        :title="$t('play.drag_hud_hint')"
-        @dblclick.stop="emit('reset-hud-position')"
+        :class="{ 'play-hud-grip-locked': hudConfig.lockPosition }"
+        :title="hudConfig.lockPosition ? $t('play.hud_lock_position') : $t('play.drag_hud_hint')"
+        @dblclick.stop="!hudConfig.lockPosition && emit('reset-hud-position')"
       >
-        <GripVertical :size="13" />
+        <Lock v-if="hudConfig.lockPosition" :size="11" />
+        <GripVertical v-else :size="13" />
       </span>
       <span v-if="hudConfig.showStatusDot" class="play-status-dot" :class="connectionDotClass" :title="connectionState"></span>
 
@@ -232,34 +229,15 @@
         @keydown.enter.prevent="togglePopover('stream', $event.currentTarget)"
         @keydown.space.prevent="togglePopover('stream', $event.currentTarget)"
       >
-        <span v-if="hudConfig.stats.codec && negotiated?.codec" class="play-hud-codec">{{ negotiated.codec.toUpperCase() }}</span>
+        <span v-if="hudConfig.stats.codec && codecBadgeLabel" class="play-hud-codec">{{ codecBadgeLabel }}</span>
         <span v-if="hudConfig.stats.resolution && hudResolutionLabel"><strong>{{ hudResolutionLabel }}</strong></span>
-        <span v-if="hudConfig.stats.fps" class="play-hud-stat-slot">
-          <span class="play-hud-stat-ghost" aria-hidden="true"><strong>{{ hudStatReserves.fps }}</strong> fps</span>
-          <span><strong>{{ formattedStats.fps }}</strong> fps</span>
+        <span v-if="hudConfig.stats.fps" class="play-hud-stat-fps"><strong>{{ formattedStats.fps }}</strong> fps</span>
+        <span v-if="hudConfig.stats.bitrate" class="play-hud-stat-bitrate">
+          <strong>{{ formattedStats.bitrate }}</strong><span v-if="hudConfig.showBitrateTarget" class="play-hud-target" :class="{ 'play-hud-target-pulse': abrPulse }">/{{ formattedStats.bitrateTarget }}</span> Mbps
         </span>
-        <span v-if="hudConfig.stats.bitrate" class="play-hud-stat-slot">
-          <span class="play-hud-stat-ghost" aria-hidden="true"><strong>{{ hudStatReserves.bitrate }}</strong><span v-if="hudConfig.showBitrateTarget" class="play-hud-target">/{{ hudStatReserves.bitrateTarget }}</span> Mbps</span>
-          <span><strong>{{ formattedStats.bitrate }}</strong><span v-if="hudConfig.showBitrateTarget" class="play-hud-target" :class="{ 'play-hud-target-pulse': abrPulse }">/{{ formattedStats.bitrateTarget }}</span> Mbps</span>
-        </span>
-        <span v-if="hudConfig.stats.rtt" class="play-hud-stat-slot">
-          <span class="play-hud-stat-ghost" aria-hidden="true"><strong>{{ hudStatReserves.rttExpanded }}</strong> ms</span>
-          <span><strong>{{ formattedStats.rttExpanded }}</strong> ms</span>
-        </span>
-        <span v-if="hudConfig.stats.decode" class="play-hud-stat-prefixed">
-          <span>dec</span>
-          <span class="play-hud-stat-slot">
-            <span class="play-hud-stat-ghost" aria-hidden="true"><strong>{{ hudStatReserves.decode }}</strong> ms</span>
-            <span><strong>{{ formattedStats.decode }}</strong> ms</span>
-          </span>
-        </span>
-        <span v-if="hudConfig.stats.loss" class="play-hud-stat-prefixed">
-          <span>loss</span>
-          <span class="play-hud-stat-slot">
-            <span class="play-hud-stat-ghost" aria-hidden="true"><strong>{{ hudStatReserves.loss }}</strong>%</span>
-            <span><strong>{{ formattedStats.loss }}</strong>%</span>
-          </span>
-        </span>
+        <span v-if="hudConfig.stats.rtt" class="play-hud-stat-rtt"><strong>{{ formattedStats.rttExpanded }}</strong> ms</span>
+        <span v-if="hudConfig.stats.decode" class="play-hud-stat-decode">dec <strong>{{ formattedStats.decode }}</strong> ms</span>
+        <span v-if="hudConfig.stats.loss" class="play-hud-stat-loss">loss <strong>{{ formattedStats.loss }}</strong>%</span>
       </div>
 
       <span v-if="hudHasVisibleStats" class="play-hud-sep"></span>
@@ -536,321 +514,43 @@
       :class="{ 'play-hud-attachments-up': hudFlipUp || popoverFlipUp }"
     >
       <!-- Inline Floating Mini-Popovers (rendered outside scrollable pill so never clipped) -->
-      <Transition name="play-hud-pop">
-        <div
-          v-if="activePopover && hudState !== 'icon'"
-          ref="popoverRef"
-          class="play-hud-popover"
-          :class="{ 'play-hud-popover-up': popoverFlipUp }"
-          :style="popoverAnchorStyle"
-          role="dialog"
-          @mousedown.stop
-          @pointerdown.stop
-          @keydown.stop
-          @keyup.stop
-          @wheel.stop
-        >
-        <!-- 1. Audio Mini-Popover -->
-        <template v-if="activePopover === 'audio'">
-          <div class="play-pop-head">
-            <span class="play-pop-title">{{ $t('play.hud_popover_audio') }}</span>
-            <span class="play-pop-val">{{ form.muteAudio ? $t('play.off') : `${form.volume}%` }}</span>
-          </div>
-          <input
-            type="range"
-            class="form-range play-pop-range"
-            min="0"
-            max="100"
-            step="2"
-            :value="form.volume"
-            @input="onPopoverVolumeInput"
-          />
-          <div class="play-pop-chips">
-            <button
-              type="button"
-              class="play-pop-chip"
-              :class="{ active: form.muteAudio }"
-              @click="emit('toggle-audio-mute')"
-            >
-              <VolumeX v-if="form.muteAudio" :size="13" />
-              <Volume2 v-else :size="13" />
-              <span>{{ $t('play.mute_audio') }}</span>
-            </button>
-            <button
-              v-if="hasActiveMic"
-              type="button"
-              class="play-pop-chip"
-              :class="{ active: micMuted }"
-              @click="emit('toggle-mic-mute')"
-            >
-              <MicOff v-if="micMuted" :size="13" />
-              <Mic v-else :size="13" />
-              <span>{{ $t('play.mute_mic') }}</span>
-            </button>
-          </div>
-        </template>
-
-        <!-- 2. Stream / Bitrate Mini-Popover -->
-        <template v-else-if="activePopover === 'stream'">
-          <div class="play-pop-head">
-            <span class="play-pop-title">{{ $t('play.bitrate') }}</span>
-            <span class="play-pop-val"><strong>{{ liveBitrateMbps }}</strong> Mbps</span>
-          </div>
-          <div class="play-pop-chips play-pop-presets">
-            <button
-              v-for="mbps in BITRATE_QUICK_PRESETS"
-              :key="mbps"
-              type="button"
-              class="play-pop-chip play-pop-chip-compact"
-              :class="{ active: Math.round(liveBitrateMbps) === mbps }"
-              @click="selectBitratePreset(mbps)"
-            >
-              {{ mbps }}M
-            </button>
-          </div>
-          <input
-            type="range"
-            class="form-range play-pop-range"
-            min="1"
-            max="150"
-            step="1"
-            :value="liveBitrateMbps"
-            @input="emit('update:liveBitrateMbps', Number($event.target.value))"
-            @change="emit('commit-live-bitrate', Number($event.target.value))"
-          />
-          <div class="play-pop-chips">
-            <button
-              type="button"
-              class="play-pop-chip"
-              :class="{ active: form.enableAbr }"
-              @click="emit('toggle-live-abr', !form.enableAbr)"
-            >
-              ABR
-            </button>
-            <button
-              v-if="serverConfig?.capabilities?.adaptiveResolution"
-              type="button"
-              class="play-pop-chip"
-              :class="{ active: form.enableAdaptiveResolution }"
-              @click="emit('toggle-live-adaptive-resolution', !form.enableAdaptiveResolution)"
-            >
-              {{ $t('play.adaptive_resolution_chip') }}
-            </button>
-            <button
-              type="button"
-              class="play-pop-chip"
-              @click="emit('request-idr')"
-            >
-              <RefreshCw :size="12" />
-              <span>IDR</span>
-            </button>
-            <button
-              type="button"
-              class="play-pop-chip"
-              @click="activePopover = 'resolution'"
-            >
-              <Monitor :size="12" />
-              <span>{{ hudResolutionLabel || $t('play.resolution') }}</span>
-            </button>
-            <button
-              type="button"
-              class="play-pop-chip"
-              :class="{ active: showPerfOverlay }"
-              @click="emit('toggle-perf-overlay')"
-            >
-              <Activity :size="12" />
-              <span>{{ $t('play.hud_stat_perf_short') }}</span>
-            </button>
-          </div>
-        </template>
-
-        <!-- 3. Touch Mode Picker Popover -->
-        <template v-else-if="activePopover === 'touchMode'">
-          <div class="play-pop-head">
-            <span class="play-pop-title">{{ $t('play.touch_mode') }}</span>
-          </div>
-          <div class="play-pop-options">
-            <button
-              type="button"
-              class="play-pop-option"
-              :class="{ active: form.touchMode === 'ios' }"
-              @click="selectTouchMode('ios')"
-            >
-              <Smartphone :size="15" />
-              <span class="play-pop-option-text">{{ $t('play.touch_ios') }}</span>
-              <Check v-if="form.touchMode === 'ios'" :size="13" class="play-pop-check" />
-            </button>
-            <button
-              type="button"
-              class="play-pop-option"
-              :class="{ active: form.touchMode === 'trackpad' }"
-              @click="selectTouchMode('trackpad')"
-            >
-              <Mouse :size="15" />
-              <span class="play-pop-option-text">{{ $t('play.touch_trackpad') }}</span>
-              <Check v-if="form.touchMode === 'trackpad'" :size="13" class="play-pop-check" />
-            </button>
-            <button
-              type="button"
-              class="play-pop-option"
-              :class="{ active: form.touchMode === 'direct' }"
-              @click="selectTouchMode('direct')"
-            >
-              <Hand :size="15" />
-              <span class="play-pop-option-text">{{ $t('play.touch_direct') }}</span>
-              <Check v-if="form.touchMode === 'direct'" :size="13" class="play-pop-check" />
-            </button>
-          </div>
-          <div v-if="form.touchMode === 'trackpad'" class="play-pop-sub">
-            <div class="play-pop-head">
-              <span class="play-pop-subtitle">{{ $t('play.trackpad_sensitivity') }}</span>
-              <span class="play-pop-val">{{ Number(form.trackpadSensitivity || 1.5).toFixed(1) }}×</span>
-            </div>
-            <input
-              type="range"
-              class="form-range play-pop-range"
-              min="0.6"
-              max="3.0"
-              step="0.1"
-              v-model.number="form.trackpadSensitivity"
-            />
-          </div>
-        </template>
-
-        <!-- 4. Custom Buttons Popover -->
-        <template v-else-if="activePopover === 'customButtons'">
-          <div class="play-pop-head">
-            <span class="play-pop-title">{{ $t('play.custom_buttons') }}</span>
-            <button
-              type="button"
-              class="play-pop-chip play-pop-chip-compact"
-              :class="{ active: customButtonsEnabled }"
-              @click="emit('toggle-custom-buttons')"
-            >
-              {{ customButtonsEnabled ? $t('play.custom_enabled') : $t('play.custom_disabled') }}
-            </button>
-          </div>
-          <div v-if="visibleCustomProfiles.length" class="play-pop-sub">
-            <div class="play-pop-subtitle mb-1">{{ $t('play.custom_profile') }}</div>
-            <div class="play-pop-chips">
-              <button
-                v-for="p in visibleCustomProfiles"
-                :key="p.id"
-                type="button"
-                class="play-pop-chip"
-                :class="{ active: customButtonsState.activeProfileId === p.id }"
-                @click="emit('select-custom-profile', p.id)"
-              >
-                {{ p.name }}
-              </button>
-            </div>
-          </div>
-          <div v-if="customButtonsState" class="play-pop-sub">
-            <div class="play-pop-head">
-              <span class="play-pop-subtitle">{{ $t('play.custom_global_opacity') }}</span>
-              <span class="play-pop-val">{{ Math.round((customButtonsState.globalOpacity ?? 0.85) * 100) }}%</span>
-            </div>
-            <input
-              type="range"
-              class="form-range play-pop-range"
-              min="0.25"
-              max="1"
-              step="0.05"
-              v-model.number="customButtonsState.globalOpacity"
-            />
-          </div>
-          <div class="play-pop-chips play-pop-footer">
-            <button
-              type="button"
-              class="play-pop-chip play-pop-chip-full"
-              :class="{ active: customButtonsEditing }"
-              @click="onEnterCustomButtonsEdit"
-            >
-              <Pencil :size="12" />
-              <span>{{ $t('play.custom_edit_layout') }}</span>
-            </button>
-          </div>
-        </template>
-
-        <!-- 5. Resolution Picker & Custom WxH Mini-Popover -->
-        <template v-else-if="activePopover === 'resolution'">
-          <div class="play-pop-head">
-            <span class="play-pop-title">{{ $t('play.resolution') }}</span>
-            <span v-if="hudResolutionLabel" class="play-pop-val"><strong>{{ hudResolutionLabel }}</strong></span>
-          </div>
-          <div class="play-pop-chips play-pop-presets">
-            <button
-              v-for="preset in RESOLUTION_QUICK_PRESETS"
-              :key="preset.label"
-              type="button"
-              class="play-pop-chip play-pop-chip-compact"
-              :class="{
-                active:
-                  currentStreamResolution.width === preset.width &&
-                  currentStreamResolution.height === preset.height,
-              }"
-              @click="applyPresetResolution(preset.width, preset.height)"
-            >
-              {{ preset.label }}
-            </button>
-          </div>
-          <form class="play-pop-res-form" @submit.prevent="submitCustomResolution">
-            <input
-              type="number"
-              inputmode="numeric"
-              class="play-pop-res-input"
-              :min="RESOLUTION_MIN_WIDTH"
-              :max="RESOLUTION_MAX_WIDTH"
-              step="2"
-              :aria-label="$t('play.custom_width')"
-              :placeholder="$t('play.custom_width')"
-              v-model.number="customResWidth"
-            />
-            <span class="play-pop-res-sep">×</span>
-            <input
-              type="number"
-              inputmode="numeric"
-              class="play-pop-res-input"
-              :min="RESOLUTION_MIN_HEIGHT"
-              :max="RESOLUTION_MAX_HEIGHT"
-              step="2"
-              :aria-label="$t('play.custom_height')"
-              :placeholder="$t('play.custom_height')"
-              v-model.number="customResHeight"
-            />
-            <button
-              type="button"
-              class="play-pop-chip play-pop-chip-compact play-pop-res-swap"
-              :title="$t('play.swap_resolution')"
-              :aria-label="$t('play.swap_resolution')"
-              @click="swapCustomResolution"
-            >
-              <ArrowLeftRight :size="12" />
-            </button>
-            <button type="submit" class="play-pop-chip play-pop-chip-compact active play-pop-res-apply">
-              {{ $t('play.custom_apply_btn') }}
-            </button>
-          </form>
-          <div class="play-pop-chips play-pop-footer">
-            <button
-              type="button"
-              class="play-pop-chip play-pop-chip-compact"
-              @click="triggerFitWindowNow"
-            >
-              {{ $t('play.fit_window_now') }}<template v-if="windowResolution"> ({{ windowResolution.width }}×{{ windowResolution.height }})</template>
-            </button>
-            <button
-              type="button"
-              class="play-pop-chip play-pop-chip-compact"
-              :class="{ active: form.dynamicResize }"
-              @click="form.dynamicResize = !form.dynamicResize"
-            >
-              {{ $t('play.dynamic_resize') }}
-            </button>
-          </div>
-        </template>
-      </div>
-    </Transition>
+      <PlayHudPopovers
+        ref="popoversRef"
+        :active-popover="activePopover"
+        :hud-state="hudState"
+        :flip-up="popoverFlipUp"
+        :anchor-style="popoverAnchorStyle"
+        :form="form"
+        :server-config="serverConfig"
+        :live-bitrate-mbps="liveBitrateMbps"
+        :hud-resolution-label="hudResolutionLabel"
+        :current-stream-resolution="currentStreamResolution"
+        :window-resolution="windowResolution"
+        :show-perf-overlay="showPerfOverlay"
+        :has-active-mic="hasActiveMic"
+        :mic-muted="micMuted"
+        :custom-buttons-enabled="customButtonsEnabled"
+        :custom-buttons-editing="customButtonsEditing"
+        :custom-buttons-state="customButtonsState"
+        :open-custom-dock-ids="openCustomDockIds"
+        :visible-custom-profiles="visibleCustomProfiles"
+        @volume-change="emit('volume-change')"
+        @toggle-audio-mute="emit('toggle-audio-mute')"
+        @toggle-mic-mute="emit('toggle-mic-mute')"
+        @update:live-bitrate-mbps="emit('update:liveBitrateMbps', $event)"
+        @commit-live-bitrate="emit('commit-live-bitrate', $event)"
+        @toggle-live-abr="emit('toggle-live-abr', $event)"
+        @toggle-live-adaptive-resolution="emit('toggle-live-adaptive-resolution', $event)"
+        @request-idr="emit('request-idr')"
+        @switch-popover="activePopover = $event"
+        @toggle-perf-overlay="emit('toggle-perf-overlay')"
+        @select-touch-mode="selectTouchMode"
+        @toggle-custom-buttons="emit('toggle-custom-buttons')"
+        @select-custom-profile="emit('select-custom-profile', $event)"
+        @enter-custom-buttons-edit="onEnterCustomButtonsEdit"
+        @apply-live-resolution="onApplyLiveResolution"
+        @fit-window-now="triggerFitWindowNow"
+      />
 
     <div v-if="hudState === 'expanded' && hudKeysOpen" class="play-hud-vkeys-bar">
       <button
@@ -898,15 +598,19 @@
     </div>
   </div>
 
-  <!-- Detailed Moonlight-style Performance Overlay (Ctrl+Alt+Shift+S) -->
-  <div v-if="showPerfOverlay" class="play-perf-overlay">
-    <div><strong>{{ (negotiated?.codec || '').toUpperCase() }}</strong> {{ stats.videoWidth || negotiated?.width }}×{{ stats.videoHeight || negotiated?.height }} @ {{ Math.round(stats.fps) }} fps</div>
-    <div>Render: {{ stats.renderWidth }}×{{ stats.renderHeight }} ({{ windowSize.dpr }}× DPR, {{ webglActive ? 'WebGL2' : 'Native' }})</div>
-    <div>Bitrate: {{ stats.bitrateMbps.toFixed(1) }} / {{ liveBitrateMbps }} Mbps {{ form.enableAbr ? '(ABR)' : '' }}</div>
-    <div>Latency: RTT {{ stats.rttMs.toFixed(1) }} ms | Dec {{ stats.decodeMs.toFixed(1) }} ms | JB {{ stats.jitterBufferMs.toFixed(1) }} ms</div>
-    <div>Health: Loss {{ stats.lossPct.toFixed(1) }}% | Drop {{ stats.framesDropped }} | NACK {{ stats.nackCount }} | PLI {{ stats.pliCount }} | Frz {{ stats.freezeCount }}</div>
-    <div v-if="stats.iceRoute">Route: {{ stats.iceRoute.toUpperCase() }} ({{ stats.localCandidateType || '?' }} ↔ {{ stats.remoteCandidateType || '?' }}<span v-if="stats.iceProtocol">, {{ stats.iceProtocol }}</span>)</div>
-  </div>
+  <!-- Objective Draggable Performance Overlay (Ctrl+Alt+Shift+S) -->
+  <PlayPerfOverlay
+    :show="showPerfOverlay"
+    :mode="hudConfig.perfOverlayMode"
+    :codec-badge-label="codecBadgeLabel"
+    :negotiated="negotiated"
+    :stats="stats"
+    :window-size="windowSize"
+    :webgl-active="webglActive"
+    :live-bitrate-mbps="liveBitrateMbps"
+    :enable-abr="Boolean(form.enableAbr)"
+    @update:mode="(m) => (hudConfig.perfOverlayMode = m)"
+  />
 </template>
 
 <script setup>
@@ -914,8 +618,6 @@ import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } 
 import { useI18n } from 'vue-i18n';
 import {
   Activity,
-  ArrowLeftRight,
-  Check,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
@@ -927,14 +629,14 @@ import {
   Hand,
   Keyboard,
   LayoutGrid,
+  Lock,
   Maximize2,
-  Mic,
-  MicOff,
   Minimize2,
   Monitor,
   MonitorPlay,
   Mouse,
   MousePointer2,
+  PanelRight,
   Pencil,
   PhoneOff,
   RefreshCw,
@@ -944,35 +646,22 @@ import {
   Volume2,
   VolumeX,
 } from 'lucide-vue-next';
-import {
-  buildHudStatReserves,
-  createHudStatWidthState,
-  formatHudStats,
-  hasAnyVisibleStat,
-  updateHudStatWidthState,
-} from './hud_config.js';
+import { formatHudStats, hasAnyVisibleStat } from './hud_config.js';
 import { getVisibleProfilesForPlatform, isMacHostPlatform } from './custom_buttons.js';
 import {
-  RESOLUTION_MAX_HEIGHT,
-  RESOLUTION_MAX_WIDTH,
-  RESOLUTION_MIN_HEIGHT,
-  RESOLUTION_MIN_WIDTH,
   clampHudRectPosition,
   computeNormalizedHudPosition,
   getViewportOrientation,
   resolveHudAutoHideEdge,
   resolveHudPixelPosition,
-  sanitizeStreamResolution,
   snapHudPositionToNearestEdge,
 } from './play_settings.js';
+import { useEscapeKey } from './use_escape_stack.js';
+import PlayHudPopovers from './PlayHudPopovers.vue';
+import PlayPerfOverlay from './PlayPerfOverlay.vue';
 
-const BITRATE_QUICK_PRESETS = [8, 15, 25, 40, 80];
-const RESOLUTION_QUICK_PRESETS = [
-  { label: '720p', width: 1280, height: 720 },
-  { label: '1080p', width: 1920, height: 1080 },
-  { label: '1440p', width: 2560, height: 1440 },
-  { label: '4K', width: 3840, height: 2160 },
-];
+defineOptions({ inheritAttrs: false });
+
 const EDGE_HIDE_LEAVE_DELAY_MS = 550;
 const EDGE_HIDE_INITIAL_DELAY_MS = 1100;
 
@@ -1003,6 +692,7 @@ const props = defineProps({
   customButtonsEnabled: { type: Boolean, default: false },
   customButtonsEditing: { type: Boolean, default: false },
   customButtonsState: { type: Object, default: null },
+  openCustomDockIds: { type: Object, default: null },
   hasActiveMic: { type: Boolean, default: false },
   micMuted: { type: Boolean, default: false },
   showPerfOverlay: { type: Boolean, default: false },
@@ -1057,15 +747,14 @@ const { t } = useI18n();
 
 const hudRef = ref(null);
 const pillRef = ref(null);
-const popoverRef = ref(null);
+const popoversRef = ref(null);
 const hudDragging = ref(false);
 const hudHovering = ref(false);
 const hudIdle = ref(false);
 const edgeRevealed = ref(false);
 const activePopover = ref(null); // null | 'audio' | 'stream' | 'touchMode' | 'customButtons' | 'resolution'
 const popoverOffsetX = ref(0);
-const customResWidth = ref(1920);
-const customResHeight = ref(1080);
+const measuredPopoverFlipUp = ref(false);
 const disconnectArmed = ref(false);
 const localToast = ref('');
 const pillScrollFade = reactive({ left: false, right: false, scrollable: false });
@@ -1104,26 +793,7 @@ function showLocalToast(message, durationMs = 2500) {
   }, durationMs);
 }
 
-const statWidthState = reactive(createHudStatWidthState());
 const formattedStats = computed(() => formatHudStats(props.stats, props.liveBitrateMbps));
-
-watch(
-  [formattedStats, () => props.form?.bitrateMbps, () => props.liveBitrateMbps],
-  ([formatted, configuredBitrateMbps, liveBitrateMbps]) => {
-    updateHudStatWidthState(statWidthState, formatted, {
-      configuredBitrateMbps,
-      liveBitrateMbps,
-    });
-  },
-  { immediate: true }
-);
-
-const hudStatReserves = computed(() =>
-  buildHudStatReserves(statWidthState, {
-    configuredBitrateMbps: props.form?.bitrateMbps,
-    liveBitrateMbps: props.liveBitrateMbps,
-  })
-);
 
 const currentStreamResolution = computed(() => {
   const w = props.stats?.videoWidth || props.negotiated?.width || props.form?.customWidth || 1920;
@@ -1131,40 +801,9 @@ const currentStreamResolution = computed(() => {
   return { width: w, height: h };
 });
 
-function syncCustomResDraft() {
-  const cur = currentStreamResolution.value;
-  customResWidth.value = cur.width;
-  customResHeight.value = cur.height;
-}
-
-watch(activePopover, (kind) => {
-  if (kind === 'resolution') {
-    syncCustomResDraft();
-  }
-});
-
-function applyPresetResolution(width, height) {
+function onApplyLiveResolution(res) {
   wakeHudActivity();
-  customResWidth.value = width;
-  customResHeight.value = height;
-  emit('apply-live-resolution', { width, height });
-  closePopover();
-}
-
-function swapCustomResolution() {
-  wakeHudActivity();
-  const prevW = customResWidth.value;
-  customResWidth.value = customResHeight.value;
-  customResHeight.value = prevW;
-}
-
-function submitCustomResolution() {
-  wakeHudActivity();
-  const safe = sanitizeStreamResolution(customResWidth.value, customResHeight.value);
-  if (!safe) return;
-  customResWidth.value = safe.width;
-  customResHeight.value = safe.height;
-  emit('apply-live-resolution', safe);
+  emit('apply-live-resolution', res);
   closePopover();
 }
 
@@ -1182,6 +821,19 @@ const hudResolutionLabel = computed(() => {
     return `${w}×${h} (↓${props.adaptiveResState.baseWidth}×${props.adaptiveResState.baseHeight})`;
   }
   return `${w}×${h}`;
+});
+
+const codecBadgeLabel = computed(() => {
+  const n = props.negotiated;
+  if (!n?.codec) return '';
+  const parts = [String(n.codec).toUpperCase()];
+  if (n.bitDepth === 10) parts.push('10b');
+  if (n.chromaSubsampling === '444') parts.push('4:4:4');
+  if (n.hdrMode === 'pq') parts.push('HDR10');
+  else if (n.hdrMode === 'hlg') parts.push('HLG');
+  else if (n.colorSpace === 'p3') parts.push('P3');
+  else if (n.colorSpace === 'bt2020') parts.push('2020');
+  return parts.join(' ');
 });
 
 const hudHasVisibleStats = computed(() => {
@@ -1252,14 +904,9 @@ const hudFlipUp = computed(() => {
 });
 
 const popoverFlipUp = computed(() => {
-  if (hudFlipUp.value) return true;
+  if (hudFlipUp.value || measuredPopoverFlipUp.value) return true;
   const h = props.windowSize?.height || (typeof window !== 'undefined' ? window.innerHeight : 720);
-  if (props.hudPos.custom && props.hudPos.y > h * 0.56) return true;
-  if (activePopover.value && hudRef.value && typeof window !== 'undefined') {
-    const rect = hudRef.value.getBoundingClientRect();
-    return rect.bottom > window.innerHeight * 0.6;
-  }
-  return false;
+  return Boolean(props.hudPos.custom && props.hudPos.y > h * 0.56);
 });
 
 const popoverAnchorStyle = computed(() => {
@@ -1527,6 +1174,7 @@ function closePopover() {
   if (!activePopover.value) return;
   activePopover.value = null;
   popoverOffsetX.value = 0;
+  measuredPopoverFlipUp.value = false;
 }
 
 function computePopoverOffset(anchorEl) {
@@ -1535,11 +1183,12 @@ function computePopoverOffset(anchorEl) {
     return;
   }
   const wrapperRect = hudRef.value.getBoundingClientRect();
+  measuredPopoverFlipUp.value = wrapperRect.bottom > window.innerHeight * 0.6;
   const anchorRect = anchorEl.getBoundingClientRect();
   const wrapperCenterX = wrapperRect.left + wrapperRect.width / 2;
   const anchorCenterX = anchorRect.left + anchorRect.width / 2;
-  let desiredOffset = anchorCenterX - wrapperCenterX;
-  const popWidth = popoverRef.value?.offsetWidth || 248;
+  const desiredOffset = anchorCenterX - wrapperCenterX;
+  const popWidth = popoversRef.value?.getEl?.()?.offsetWidth || 248;
   const halfPop = popWidth / 2;
   const minCenter = 8 + halfPop;
   const maxCenter = window.innerWidth - 8 - halfPop;
@@ -1554,6 +1203,9 @@ function togglePopover(kind, anchorEl) {
     closePopover();
     return;
   }
+  if (hudRef.value && typeof window !== 'undefined') {
+    measuredPopoverFlipUp.value = hudRef.value.getBoundingClientRect().bottom > window.innerHeight * 0.6;
+  }
   activePopover.value = kind;
   nextTick(() => computePopoverOffset(anchorEl));
 }
@@ -1561,19 +1213,6 @@ function togglePopover(kind, anchorEl) {
 function onStatsTriggerClick(e) {
   if (performance.now() - lastDragMovedAt < 220) return;
   togglePopover('stream', e.currentTarget);
-}
-
-function onPopoverVolumeInput(e) {
-  const val = Number(e.target.value);
-  if (Number.isFinite(val)) {
-    props.form.volume = val;
-    emit('volume-change');
-  }
-}
-
-function selectBitratePreset(mbps) {
-  emit('update:liveBitrateMbps', mbps);
-  emit('commit-live-bitrate', mbps);
 }
 
 function selectTouchMode(mode) {
@@ -1587,6 +1226,31 @@ function selectTouchMode(mode) {
 function onEnterCustomButtonsEdit() {
   closePopover();
   emit('toggle-custom-buttons-edit');
+}
+
+const hasAnyOpenCustomDock = computed(() => {
+  const st = props.customButtonsState;
+  const prof = st?.profiles?.find((p) => p.id === st.activeProfileId) || st?.profiles?.[0];
+  return Array.isArray(prof?.docks) && prof.docks.some((d) => Boolean(props.openCustomDockIds?.has(d.id)));
+});
+
+function onCompactCustomButtonsClick(anchorEl) {
+  wakeHudActivity();
+  if (!props.customButtonsEnabled) {
+    emit('toggle-custom-buttons');
+    return;
+  }
+  const st = props.customButtonsState;
+  const activeProf = st?.profiles?.find((p) => p.id === st.activeProfileId) || st?.profiles?.[0];
+  const docks = Array.isArray(activeProf?.docks) ? activeProf.docks : [];
+  if (st && docks.length === 1 && props.openCustomDockIds) {
+    st.collapsed = false;
+    const id = docks[0].id;
+    if (props.openCustomDockIds.has(id)) props.openCustomDockIds.delete(id);
+    else props.openCustomDockIds.add(id);
+    return;
+  }
+  togglePopover('customButtons', anchorEl);
 }
 
 function startBtnLongPress(e, popoverKind, anchorEl) {
@@ -1679,12 +1343,12 @@ function onWindowPopoverPointerDown(e) {
   }
 }
 
-function onWindowPopoverKeyDown(e) {
-  if (!activePopover.value || e.key !== 'Escape' || e.isComposing) return;
-  e.preventDefault();
-  e.stopImmediatePropagation();
-  closePopover();
-}
+useEscapeKey(
+  () => Boolean(activePopover.value),
+  () => {
+    closePopover();
+  }
+);
 
 watch(
   [() => props.hudState, () => props.drawerOpen, () => props.hudCustomizerOpen],
@@ -1914,6 +1578,7 @@ function onHudPointerDown(e, isIconMode) {
 
 function onHudWindowPointerMove(e) {
   if (!hudDragSession || hudDragSession.pointerId !== e.pointerId) return;
+  if (props.hudConfig?.lockPosition) return;
   const dx = e.clientX - hudDragSession.startX;
   const dy = e.clientY - hudDragSession.startY;
   if (!hudDragSession.moved) {
@@ -2010,7 +1675,6 @@ onMounted(() => {
     detectedCoarsePointer.value = window.matchMedia('(pointer: coarse)').matches;
   }
   window.addEventListener('pointerdown', onWindowPopoverPointerDown, { capture: true });
-  window.addEventListener('keydown', onWindowPopoverKeyDown, { capture: true });
   nextTick(() => {
     clampPosition();
     updatePillScrollFade();
@@ -2034,7 +1698,6 @@ onBeforeUnmount(() => {
   clearTimeout(localToastTimer);
   detachHudDragListeners();
   window.removeEventListener('pointerdown', onWindowPopoverPointerDown, { capture: true });
-  window.removeEventListener('keydown', onWindowPopoverKeyDown, { capture: true });
   hudDragSession = null;
   hudDragging.value = false;
 });
@@ -2148,7 +1811,7 @@ watch(
   margin: 0;
   border: none;
   background: transparent;
-  cursor: pointer !important;
+  cursor: pointer;
   pointer-events: auto;
   touch-action: manipulation;
   opacity: 0;
@@ -2243,10 +1906,8 @@ watch(
   border-radius: 999px;
   background: rgba(226, 232, 240, 0.44);
   border: 1px solid rgba(15, 23, 42, 0.34);
-  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.36);
-  backdrop-filter: var(--play-blur-subtle);
-  -webkit-backdrop-filter: var(--play-blur-subtle);
-  transition: background-color 160ms ease, box-shadow 160ms ease, transform 160ms ease;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.34);
+  transition: background-color 140ms ease, transform 140ms ease;
 }
 
 .play-hud-edge-handle-top .play-hud-edge-pill,
@@ -2330,13 +1991,11 @@ watch(
   padding: 0;
   border-radius: var(--play-radius-pill);
   border: 1px solid var(--play-border-strong);
-  background: var(--play-surface-bar);
-  backdrop-filter: var(--play-blur-bar);
-  -webkit-backdrop-filter: var(--play-blur-bar);
+  background: rgba(16, 19, 27, 0.92);
   color: var(--play-text);
   box-shadow: var(--play-shadow-bar);
   opacity: var(--hud-opacity, 0.95);
-  cursor: pointer !important;
+  cursor: pointer;
   transition: opacity 180ms ease, background-color 150ms ease, border-color 150ms ease, transform 140ms ease,
     width 160ms ease, height 160ms ease, border-radius 160ms ease;
 }
@@ -2414,7 +2073,7 @@ watch(
 
 .play-hud-icon-btn.play-hud-dragging {
   opacity: 0.95;
-  cursor: grabbing !important;
+  cursor: grabbing;
   border-color: var(--play-border-accent-strong);
 }
 
@@ -2438,7 +2097,7 @@ watch(
   color: rgba(203, 213, 225, 0.58);
   padding: 2px 1px;
   margin-left: -2px;
-  cursor: grab !important;
+  cursor: grab;
   touch-action: none;
   flex-shrink: 0;
   transition: color 140ms ease;
@@ -2458,7 +2117,7 @@ watch(
   touch-action: none;
   user-select: none;
   -webkit-user-select: none;
-  cursor: grab !important;
+  cursor: grab;
   box-sizing: border-box;
   display: inline-flex;
   align-items: center;
@@ -2472,9 +2131,7 @@ watch(
   gap: calc(5px * var(--hud-scale, 1));
   padding: calc(5px * var(--hud-scale, 1)) calc(10px * var(--hud-scale, 1));
   border-radius: var(--play-radius-pill);
-  background: var(--play-surface-bar);
-  backdrop-filter: var(--play-blur-bar);
-  -webkit-backdrop-filter: var(--play-blur-bar);
+  background: rgba(16, 19, 27, 0.92);
   border: 1px solid var(--play-border);
   color: var(--play-text);
   font-size: calc(12px * var(--hud-scale, 1));
@@ -2511,7 +2168,7 @@ watch(
 
 .play-hud-pill.play-hud-dragging,
 .play-hud-pill.play-hud-dragging .play-hud-grip {
-  cursor: grabbing !important;
+  cursor: grabbing;
   border-color: var(--play-border-accent-strong);
   opacity: 0.96;
 }
@@ -2539,7 +2196,7 @@ watch(
   padding: 2px calc(6px * var(--hud-scale, 1));
   margin: -2px 0;
   border-radius: var(--play-radius-pill);
-  cursor: pointer !important;
+  cursor: pointer;
   touch-action: none;
   flex-shrink: 0;
   font-variant-numeric: tabular-nums;
@@ -2567,31 +2224,34 @@ watch(
   white-space: nowrap;
 }
 
-.play-hud-stat-slot {
-  display: inline-grid;
-  align-items: baseline;
-  justify-items: end;
+.play-hud-stat-fps,
+.play-hud-stat-bitrate,
+.play-hud-stat-rtt,
+.play-hud-stat-decode,
+.play-hud-stat-loss {
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
+  text-align: right;
 }
 
-.play-hud-stat-slot > * {
-  grid-area: 1 / 1;
+.play-hud-stat-fps {
+  min-width: 6.5ch;
 }
 
-.play-hud-stat-ghost {
-  visibility: hidden;
-  pointer-events: none;
-  user-select: none;
-  -webkit-user-select: none;
+.play-hud-stat-bitrate {
+  min-width: 11.5ch;
 }
 
-.play-hud-stat-prefixed {
-  display: inline-flex;
-  align-items: baseline;
-  gap: 0.3em;
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
+.play-hud-stat-rtt {
+  min-width: 6.5ch;
+}
+
+.play-hud-stat-decode {
+  min-width: 9.5ch;
+}
+
+.play-hud-stat-loss {
+  min-width: 8.5ch;
 }
 
 .play-hud-target {
@@ -2646,7 +2306,7 @@ watch(
   border: none;
   background: rgba(255, 255, 255, 0.08);
   color: #f8fafc;
-  cursor: pointer !important;
+  cursor: pointer;
   flex-shrink: 0;
   transition: background-color 140ms ease, color 140ms ease, box-shadow 140ms ease;
 }
@@ -2712,7 +2372,7 @@ watch(
   border: none;
   background: transparent;
   color: #f8fafc;
-  cursor: pointer !important;
+  cursor: pointer;
   padding: 0;
   transition: background-color 140ms ease, color 140ms ease;
 }
@@ -2803,230 +2463,7 @@ watch(
   box-shadow: 0 1px 4px rgba(0, 0, 0, 0.45);
 }
 
-/* ---------- Inline Mini-Popovers ---------- */
-
-.play-hud-popover {
-  pointer-events: auto;
-  z-index: var(--play-z-popover);
-  width: min(264px, calc(100vw - 16px));
-  max-height: calc(100dvh - 80px);
-  overflow-y: auto;
-  padding: 10px 12px;
-  border-radius: var(--play-radius-panel);
-  background: var(--play-surface-drawer);
-  backdrop-filter: var(--play-blur-panel);
-  -webkit-backdrop-filter: var(--play-blur-panel);
-  border: 1px solid var(--play-border-strong);
-  box-shadow: var(--play-shadow-panel);
-  color: var(--play-text);
-  font-size: 12px;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  transform: translateX(var(--pop-offset-x, 0px));
-  cursor: default !important;
-  user-select: none;
-}
-
-.play-hud-pop-enter-active,
-.play-hud-pop-leave-active {
-  transition: opacity 140ms ease, transform 150ms cubic-bezier(0.22, 1, 0.36, 1);
-}
-
-.play-hud-pop-enter-from,
-.play-hud-pop-leave-to {
-  opacity: 0;
-  transform: translateX(var(--pop-offset-x, 0px)) translateY(-6px) scale(0.97);
-}
-
-.play-hud-popover-up.play-hud-pop-enter-from,
-.play-hud-popover-up.play-hud-pop-leave-to {
-  transform: translateX(var(--pop-offset-x, 0px)) translateY(6px) scale(0.97);
-}
-
-.play-pop-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-
-.play-pop-title {
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--play-text);
-}
-
-.play-pop-subtitle {
-  font-size: 11px;
-  color: var(--play-text-muted);
-}
-
-.play-pop-val {
-  font-size: 11px;
-  color: var(--play-text-secondary);
-  font-variant-numeric: tabular-nums;
-}
-
-.play-pop-range {
-  width: 100%;
-  margin: 0;
-}
-
-.play-pop-chips {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 5px;
-}
-
-.play-pop-presets {
-  justify-content: space-between;
-}
-
-.play-pop-chip {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 5px;
-  padding: 5px 9px;
-  min-height: 28px;
-  border-radius: var(--play-radius-control);
-  border: 1px solid var(--play-border-strong);
-  background: var(--play-surface-control);
-  color: var(--play-text);
-  font-size: 11px;
-  font-weight: 500;
-  cursor: pointer !important;
-  transition: background-color 140ms ease, border-color 140ms ease;
-}
-
-.play-pop-chip-compact {
-  padding: 3px 7px;
-  min-height: 24px;
-  font-size: 11px;
-}
-
-.play-pop-chip-full {
-  width: 100%;
-}
-
-@media (hover: hover) {
-  .play-pop-chip:hover:not(.active) {
-    background: var(--play-surface-control-hover);
-  }
-}
-
-.play-pop-chip.active {
-  background: var(--play-accent-bg);
-  border-color: var(--play-accent-border);
-  color: var(--play-accent-fg);
-}
-
-.play-pop-options {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.play-pop-option {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  width: 100%;
-  padding: 7px 9px;
-  min-height: 34px;
-  border-radius: var(--play-radius-control);
-  border: 1px solid var(--play-border-subtle);
-  background: var(--play-surface-subtle);
-  color: var(--play-text);
-  font-size: 12px;
-  text-align: left;
-  cursor: pointer !important;
-  transition: background-color 140ms ease, border-color 140ms ease;
-}
-
-@media (hover: hover) {
-  .play-pop-option:hover:not(.active) {
-    background: var(--play-surface-control-hover);
-  }
-}
-
-.play-pop-option.active {
-  background: var(--play-accent-soft);
-  border-color: var(--play-accent-border);
-  color: var(--play-text);
-}
-
-.play-pop-option-text {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.play-pop-check {
-  color: var(--play-accent-text);
-  flex-shrink: 0;
-}
-
-.play-pop-sub {
-  padding-top: 6px;
-  border-top: 1px solid var(--play-border-subtle);
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-}
-
-.play-pop-footer {
-  padding-top: 4px;
-  border-top: 1px solid var(--play-border-subtle);
-}
-
-.play-pop-res-form {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-}
-
-.play-pop-res-input {
-  flex: 1 1 0;
-  min-width: 0;
-  width: 0;
-  height: 28px;
-  padding: 0 6px;
-  border-radius: var(--play-radius-control);
-  border: 1px solid var(--play-border-strong);
-  background: var(--play-surface-control);
-  color: var(--play-text);
-  font-size: 12px;
-  font-variant-numeric: tabular-nums;
-  text-align: center;
-  outline: none;
-  user-select: text;
-  -webkit-user-select: text;
-}
-
-.play-pop-res-input:focus {
-  border-color: var(--play-accent-border);
-}
-
-.play-pop-res-sep {
-  font-size: 11px;
-  color: var(--play-text-muted);
-  flex-shrink: 0;
-}
-
-.play-pop-res-swap {
-  padding: 3px 6px;
-  flex-shrink: 0;
-}
-
-.play-pop-res-apply {
-  flex-shrink: 0;
-}
-
-/* ---------- Toast, Warn, Perf Overlay, VKeys ---------- */
+/* ---------- Toast, Warn, VKeys ---------- */
 
 .play-hud-toast {
   pointer-events: none;
@@ -3048,39 +2485,16 @@ watch(
   border: 1px solid rgba(251, 191, 36, 0.45);
 }
 
-.play-perf-overlay {
-  position: fixed;
-  top: max(56px, calc(env(safe-area-inset-top) + 48px));
-  left: max(12px, env(safe-area-inset-left));
-  z-index: var(--play-z-perf);
-  pointer-events: none;
-  contain: layout style;
-  padding: 8px 12px;
-  border-radius: 10px;
-  background: var(--play-surface-bar);
-  backdrop-filter: var(--play-blur-bar);
-  -webkit-backdrop-filter: var(--play-blur-bar);
-  border: 1px solid var(--play-border);
-  color: var(--play-text-secondary);
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  font-size: 11px;
-  line-height: 1.5;
-  font-variant-numeric: tabular-nums;
-  min-width: min(54ch, calc(100vw - 24px));
-}
-
 .play-hud-vkeys-bar {
   pointer-events: auto;
-  cursor: default !important;
+  cursor: default;
   box-sizing: border-box;
   display: inline-flex;
   align-items: center;
   gap: 4px;
   padding: 4px 7px;
   border-radius: 12px;
-  background: var(--play-surface-bar);
-  backdrop-filter: var(--play-blur-bar);
-  -webkit-backdrop-filter: var(--play-blur-bar);
+  background: rgba(16, 19, 27, 0.94);
   border: 1px solid var(--play-border);
   box-shadow: var(--play-shadow-bar);
   overflow-x: auto;
@@ -3115,7 +2529,7 @@ watch(
   font-size: 11px;
   font-weight: 600;
   line-height: 1;
-  cursor: pointer !important;
+  cursor: pointer;
 }
 
 .play-mbtn.active {
@@ -3215,11 +2629,6 @@ watch(
     height: 34px;
     padding: 0 9px;
     font-size: 12px;
-  }
-
-  .play-pop-chip {
-    min-height: 32px;
-    padding: 5px 10px;
   }
 }
 </style>

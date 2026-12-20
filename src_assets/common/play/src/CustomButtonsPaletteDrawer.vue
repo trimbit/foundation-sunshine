@@ -1,57 +1,36 @@
 <template>
-  <!-- VoidLink-style Quick Widget Palette Drawer -->
-  <div
-    v-if="open"
-    :ref="(el) => onPanelEl && onPanelEl('palette', el)"
-    class="cb-palette"
-    :class="{ 'cb-panel-dragging': dragging }"
-    :style="panelStyle"
-    @pointerdown.stop
-    @click.stop
-  >
-    <div
-      class="cb-ins-header cb-drag-header"
-      :title="$t('play.custom_drag_panel_hint')"
-      @pointerdown="emit('panel-pointerdown', 'palette', $event)"
-      @dblclick.stop="emit('reset-panel-position', 'palette')"
-    >
-      <span class="cb-ins-title">
-        <GripVertical :size="13" class="cb-drag-icon" />
-        <span>{{ $t('play.custom_palette_title') }}</span>
-      </span>
-      <div class="cb-ins-header-actions">
-        <button type="button" class="cb-tbtn cb-tbtn-accent" @click="emit('add-blank')">
-          <Plus :size="12" />
-          <span>{{ $t('play.custom_blank_btn') }}</span>
-        </button>
-        <button type="button" class="cb-tbtn" @click="emit('close')">
-          <X :size="13" />
+  <!-- Docked Quick Widget Palette Panel -->
+  <div class="cb-palette-docked">
+    <div class="cb-palette-bar">
+      <div class="cb-palette-tabs">
+        <button
+          v-for="g in paletteGroups"
+          :key="g.id"
+          type="button"
+          class="cb-seg-btn"
+          :class="{ active: activePaletteGroup === g.id }"
+          @click="activePaletteGroup = g.id"
+        >
+          {{ $t(g.labelKey) }}
         </button>
       </div>
-    </div>
-
-    <div class="cb-palette-tabs">
-      <button
-        v-for="g in paletteGroups"
-        :key="g.id"
-        type="button"
-        class="cb-seg-btn"
-        :class="{ active: activePaletteGroup === g.id }"
-        @click="activePaletteGroup = g.id"
-      >
-        {{ $t(g.labelKey) }}
+      <button type="button" class="cb-tbtn cb-tbtn-accent" @click="emit('add-blank')">
+        <Plus :size="12" />
+        <span>{{ $t('play.custom_blank_btn') }}</span>
       </button>
     </div>
 
-    <div class="cb-palette-grid play-ui-scroll">
+    <div class="cb-palette-grid">
       <button
         v-for="(tpl, idx) in currentPaletteItems"
         :key="`${activePaletteGroup}_${idx}`"
         type="button"
         class="cb-pal-chip"
+        :title="tpl.hint ? `${tpl.label} · ${tpl.hint}` : tpl.label"
         @click="emit('add-template', tpl)"
       >
         <span>{{ tpl.label }}</span>
+        <span v-if="tpl.hint" class="cb-pal-hint">{{ tpl.hint }}</span>
         <span v-if="tpl.trigger === 'toggle'" class="cb-pal-tag">锁</span>
         <span v-else-if="tpl.trigger === 'hold'" class="cb-pal-tag">按</span>
         <span v-else-if="tpl.trigger === 'switcher'" class="cb-pal-tag">切</span>
@@ -63,18 +42,14 @@
 
 <script setup>
 import { computed, ref, watch } from 'vue';
-import { GripVertical, Plus, X } from 'lucide-vue-next';
+import { Plus } from 'lucide-vue-next';
 import { getWidgetPaletteGroupsForPlatform } from './custom_buttons.js';
 
 const props = defineProps({
-  open: { type: Boolean, default: false },
   hostPlatform: { type: String, default: '' },
-  dragging: { type: Boolean, default: false },
-  panelStyle: { type: Object, default: () => ({}) },
-  onPanelEl: { type: Function, default: null },
 });
 
-const emit = defineEmits(['close', 'panel-pointerdown', 'reset-panel-position', 'add-blank', 'add-template']);
+const emit = defineEmits(['add-blank', 'add-template']);
 
 const paletteGroups = computed(() => getWidgetPaletteGroupsForPlatform(props.hostPlatform));
 const activePaletteGroup = ref(paletteGroups.value[0]?.id || '');
@@ -96,45 +71,31 @@ const currentPaletteItems = computed(() => {
 </script>
 
 <style scoped>
-/* Quick Widget Palette Drawer */
-.cb-palette {
-  position: fixed;
-  top: max(92px, calc(env(safe-area-inset-top) + 88px));
-  left: 50%;
-  transform: translateX(-50%);
-  width: min(420px, calc(100vw - 20px));
-  max-height: min(320px, calc(100vh - 150px));
+.cb-palette-docked {
   display: flex;
   flex-direction: column;
-  border-radius: var(--play-radius-panel);
-  background: var(--play-surface-panel);
-  border: 1px solid var(--play-border-accent);
-  backdrop-filter: var(--play-blur-panel);
-  -webkit-backdrop-filter: var(--play-blur-panel);
-  box-shadow: var(--play-shadow-panel);
-  color: var(--play-text);
-  z-index: var(--play-z-palette);
-  pointer-events: auto;
-  touch-action: manipulation;
-  cursor: default !important;
-  overflow: hidden;
-  transition: opacity 140ms ease, border-color 140ms ease;
+  gap: 10px;
+}
+
+.cb-palette-bar {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
 }
 
 .cb-palette-tabs {
   display: flex;
   flex-wrap: wrap;
   gap: 4px;
-  padding: 7px 10px 4px;
+  flex: 1;
 }
 
 .cb-palette-grid {
-  padding: 8px 10px 12px;
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
-  overflow-y: auto;
-  touch-action: pan-y;
 }
 
 .cb-pal-chip {
@@ -148,13 +109,19 @@ const currentPaletteItems = computed(() => {
   color: #f8fafc;
   font-size: 12px;
   font-weight: 600;
-  cursor: pointer !important;
+  cursor: pointer;
   transition: background-color 120ms ease, border-color 120ms ease;
 }
 
 .cb-pal-chip:hover {
   background: var(--play-accent-soft);
   border-color: var(--play-accent-border);
+}
+
+.cb-pal-hint {
+  font-size: 10.5px;
+  font-weight: 400;
+  color: var(--play-text-muted);
 }
 
 .cb-pal-tag {

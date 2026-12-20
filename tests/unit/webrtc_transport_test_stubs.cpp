@@ -12,6 +12,7 @@
 #include "src/stream.h"
 #include "src/webrtc/webrtc_host.h"
 
+#include <array>
 #include <boost/log/sources/severity_logger.hpp>
 
 boost::log::sources::severity_logger<int> verbose;
@@ -30,6 +31,7 @@ thread_pool_util::ThreadPool task_pool { 2 };
 namespace video {
   int active_hevc_mode = 0;
   int active_av1_mode = 0;
+  std::array<bool, 3> last_encoder_probe_supported_yuv444_for_codec = {};
 }  // namespace video
 
 namespace mail {

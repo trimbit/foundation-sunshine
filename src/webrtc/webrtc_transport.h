@@ -21,6 +21,7 @@
 #include "webrtc_pacer.h"
 #include "webrtc_protocol.h"
 #include "webrtc_rtp.h"
+#include "webrtc_startup_idr.h"
 
 namespace webrtc {
   struct offer_request_t {
@@ -41,6 +42,11 @@ namespace webrtc {
     bool audio_vbr = true;
     bool audio_silence_suppression = true;
     bool full_range = false;
+    int bit_depth = 8;
+    std::string chroma_subsampling = "420";
+    std::string color_space = "bt709";
+    std::string hdr_mode = "sdr";
+    std::string jitter_mode = "ultra";
     bool enable_abr = false;
     bool force_relay = false;
     int packetsize = 0;  // 0 = default (kDefaultPacketsize)
@@ -64,6 +70,12 @@ namespace webrtc {
     int audio_packet_duration_ms = 20;
     bool audio_vbr = true;
     bool audio_silence_suppression = true;
+    int bit_depth = 8;
+    std::string chroma_subsampling = "420";
+    std::string color_space = "bt709";
+    std::string hdr_mode = "sdr";
+    bool full_range = false;
+    int hevc_profile_id = 1;
     bool use_vdd = false;
     int custom_screen_mode = -1;
   };
@@ -77,6 +89,23 @@ namespace webrtc {
     std::string type = "answer";
     negotiated_params_t negotiated;
   };
+
+  /**
+   * @brief Unified host video codec and color-profile capabilities honoring both encoder probe results
+   *        and configured `video::active_hevc_mode` / `video::active_av1_mode`.
+   */
+  struct host_codec_capabilities_t {
+    bool hevc_enabled = false;
+    bool av1_enabled = false;
+    host_video_capabilities_t h264 {};
+    host_video_capabilities_t hevc {};
+    host_video_capabilities_t av1 {};
+  };
+
+  /**
+   * @brief Resolve effective host video codec capabilities (single source of truth for /api/webrtc/config and offer negotiation).
+   */
+  [[nodiscard]] host_codec_capabilities_t probe_host_codec_capabilities() noexcept;
 
   /**
    * @brief Resolve configured ICE servers from runtime config using fresh ephemeral TURN credentials when configured.
@@ -173,68 +202,6 @@ namespace webrtc {
     bool epoch_set_ = false;
     std::chrono::steady_clock::time_point epoch_ {};
     std::uint32_t last_rtp_ts_ = 0;
-  };
-
-  struct startup_idr_action_t {
-    bool request_idr_now = false;
-    bool cancel_timers = false;
-    std::vector<std::chrono::milliseconds> schedule_delays;
-  };
-
-  /**
-   * @brief Bounded deterministic startup IDR reinforcement state machine.
-   *
-   * Eliminates cold-start zero-decoded-frame hangs from DTLS/SRTP handshake races or encoder
-   * startup latency by scheduling at most a short bounded burst of follow-up IDRs until the
-   * client confirms decoded frames (or the short startup window expires).
-   */
-  class startup_idr_reinforcer_t {
-  public:
-    explicit startup_idr_reinforcer_t(
-      std::chrono::milliseconds pre_idr_nudge_delay = std::chrono::milliseconds(250),
-      std::chrono::milliseconds post_idr_delay_1 = std::chrono::milliseconds(200),
-      std::chrono::milliseconds post_idr_delay_2 = std::chrono::milliseconds(550)
-    ) noexcept:
-        pre_idr_nudge_delay_ { pre_idr_nudge_delay },
-        post_idr_delay_1_ { post_idr_delay_1 },
-        post_idr_delay_2_ { post_idr_delay_2 } {}
-
-    [[nodiscard]] startup_idr_action_t on_video_open();
-    [[nodiscard]] startup_idr_action_t on_stream_started();
-    [[nodiscard]] startup_idr_action_t on_first_idr_sent();
-    [[nodiscard]] startup_idr_action_t on_timer_fired(std::uint64_t generation);
-    [[nodiscard]] startup_idr_action_t on_client_confirmed();
-    [[nodiscard]] startup_idr_action_t on_close();
-
-    [[nodiscard]] std::uint64_t generation() const noexcept {
-      return generation_;
-    }
-
-    [[nodiscard]] bool confirmed() const noexcept {
-      return confirmed_;
-    }
-
-    [[nodiscard]] bool first_idr_sent() const noexcept {
-      return first_idr_sent_;
-    }
-
-    [[nodiscard]] std::size_t reinforcements_dispatched() const noexcept {
-      return dispatched_;
-    }
-
-  private:
-    std::chrono::milliseconds pre_idr_nudge_delay_;
-    std::chrono::milliseconds post_idr_delay_1_;
-    std::chrono::milliseconds post_idr_delay_2_;
-    bool video_open_ = false;
-    bool stream_started_ = false;
-    bool first_idr_sent_ = false;
-    bool pre_idr_armed_ = false;
-    bool post_idr_armed_ = false;
-    bool confirmed_ = false;
-    bool closed_ = false;
-    std::uint64_t generation_ = 0;
-    std::size_t dispatched_ = 0;
   };
 
   /**

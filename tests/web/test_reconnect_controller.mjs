@@ -97,6 +97,29 @@ test('ReconnectController retries with backoff and resets on onConnected', async
   assert.equal(clock.pendingCount(), 0);
 });
 
+test('a transport failure during negotiation wins over a late successful offer', async () => {
+  const clock = createFakeClock();
+  let calls = 0;
+  const ctrl = new ReconnectController({
+    ...clock,
+    backoffMs: [100, 200],
+    shouldReconnect: () => true,
+    doReconnect: async () => {
+      if (++calls === 1) ctrl.onConnectionLost('ICE failed');
+      return { ok: true };
+    },
+  });
+  ctrl.triggerManualReconnect();
+  await clock.advance(0);
+  assert.equal(ctrl.getSnapshot().lastError, 'ICE failed');
+  assert.equal(ctrl.getSnapshot().status, 'scheduled');
+  await clock.advance(200);
+  assert.equal(calls, 2);
+  ctrl.onConnected();
+  assert.equal(ctrl.getSnapshot().attempt, 0);
+  ctrl.destroy();
+});
+
 test('ReconnectController respects maxAttempts even when offer succeeds before ICE fails', async () => {
   const clock = createFakeClock();
   let calls = 0;
@@ -367,4 +390,48 @@ test('WebRtcStreamSession.getConnectionHealth classifies connection states accur
 
   session.closed = true;
   assert.equal(session.getConnectionHealth(), 'closed');
+});
+
+test('ReconnectController ticks countdown once per second (1000ms interval, no 250ms polling)', async () => {
+  const clock = createFakeClock(0);
+  const intervals = [];
+  const snapshots = [];
+  const ctrl = new ReconnectController({
+    ...clock,
+    setIntervalFn(fn, ms) {
+      intervals.push(ms);
+      return clock.setIntervalFn(fn, ms);
+    },
+    backoffMs: [3000],
+    shouldReconnect: () => true,
+    getHealth: () => 'dead',
+    onStateChange: (snap) => snapshots.push({ t: clock.now(), sec: snap.countdownSec, status: snap.status }),
+    doReconnect: async () => ({ ok: true }),
+  });
+
+  ctrl.onConnectionLost('ICE dropped');
+  assert.deepEqual(intervals, [1000]);
+  await clock.advance(999);
+  assert.equal(ctrl.getSnapshot().countdownSec, 3);
+  await clock.advance(1);
+  assert.equal(ctrl.getSnapshot().countdownSec, 2);
+  await clock.advance(1000);
+  assert.equal(ctrl.getSnapshot().countdownSec, 1);
+  await clock.advance(1000);
+  assert.equal(ctrl.getSnapshot().status, 'idle');
+  assert.equal(clock.pendingCount(), 0);
+});
+
+test('WebRtcStreamSession deduplicates fatal disconnect callbacks across connection, ICE, and control channel events', () => {
+  const errors = [];
+  const session = new WebRtcStreamSession({
+    onError: (msg) => errors.push(msg),
+  });
+  session.started = true;
+  session.closed = false;
+
+  assert.equal(session._reportFatalDisconnect('WebRTC connection failed'), true);
+  assert.equal(session._reportFatalDisconnect('ICE connection failed'), false);
+  assert.equal(session._reportFatalDisconnect('Control channel closed unexpectedly'), false);
+  assert.deepEqual(errors, ['WebRTC connection failed']);
 });

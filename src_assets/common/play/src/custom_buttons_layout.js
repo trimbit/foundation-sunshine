@@ -19,9 +19,9 @@ export const FAB_POS_BOUNDS = Object.freeze({
 
 export const BUTTON_SIZE_BOUNDS = Object.freeze({
   minW: 32,
-  maxW: 160,
+  maxW: 180,
   minH: 28,
-  maxH: 110,
+  maxH: 120,
   minCircle: 36,
   maxCircle: 110,
 });
@@ -81,9 +81,10 @@ export function resolveButtonGeometryForOrientation(btn, orientation = 'landscap
   const orient = orientation === 'portrait' ? 'portrait' : 'landscape';
   const baseX = clampNumber(Number(btn?.xPct ?? 50), BUTTON_POS_BOUNDS.minX, BUTTON_POS_BOUNDS.maxX);
   const baseY = clampNumber(Number(btn?.yPct ?? 50), BUTTON_POS_BOUNDS.minY, BUTTON_POS_BOUNDS.maxY);
-  const baseW = Math.round(clampNumber(Number(btn?.width ?? 54), BUTTON_SIZE_BOUNDS.minW, 180));
-  const baseH = Math.round(clampNumber(Number(btn?.height ?? 42), BUTTON_SIZE_BOUNDS.minH, 120));
+  const baseW = Math.round(clampNumber(Number(btn?.width ?? 54), BUTTON_SIZE_BOUNDS.minW, BUTTON_SIZE_BOUNDS.maxW));
+  const baseH = Math.round(clampNumber(Number(btn?.height ?? 42), BUTTON_SIZE_BOUNDS.minH, BUTTON_SIZE_BOUNDS.maxH));
 
+  const syncSize = Boolean(btn?.syncOrientationSize);
   const explicit = btn?.layouts?.[orient];
   if (explicit && typeof explicit === 'object') {
     const hasCoords = Number.isFinite(Number(explicit.xPct)) && Number.isFinite(Number(explicit.yPct));
@@ -91,20 +92,24 @@ export function resolveButtonGeometryForOrientation(btn, orientation = 'landscap
       return {
         xPct: roundTenth(clampNumber(Number(explicit.xPct), BUTTON_POS_BOUNDS.minX, BUTTON_POS_BOUNDS.maxX)),
         yPct: roundTenth(clampNumber(Number(explicit.yPct), BUTTON_POS_BOUNDS.minY, BUTTON_POS_BOUNDS.maxY)),
-        width: Math.round(
-          clampNumber(
-            Number.isFinite(Number(explicit.width)) ? Number(explicit.width) : baseW,
-            BUTTON_SIZE_BOUNDS.minW,
-            180
-          )
-        ),
-        height: Math.round(
-          clampNumber(
-            Number.isFinite(Number(explicit.height)) ? Number(explicit.height) : baseH,
-            BUTTON_SIZE_BOUNDS.minH,
-            120
-          )
-        ),
+        width: syncSize
+          ? baseW
+          : Math.round(
+              clampNumber(
+                Number.isFinite(Number(explicit.width)) ? Number(explicit.width) : baseW,
+                BUTTON_SIZE_BOUNDS.minW,
+                BUTTON_SIZE_BOUNDS.maxW
+              )
+            ),
+        height: syncSize
+          ? baseH
+          : Math.round(
+              clampNumber(
+                Number.isFinite(Number(explicit.height)) ? Number(explicit.height) : baseH,
+                BUTTON_SIZE_BOUNDS.minH,
+                BUTTON_SIZE_BOUNDS.maxH
+              )
+            ),
         hasExplicitLayout: true,
       };
     }
@@ -136,8 +141,8 @@ export function applyOrientationLayoutToButton(btn, orientation, patch = {}) {
     btn.layouts[other] = {
       xPct: roundTenth(clampNumber(Number(btn.xPct ?? 50), BUTTON_POS_BOUNDS.minX, BUTTON_POS_BOUNDS.maxX)),
       yPct: roundTenth(clampNumber(Number(btn.yPct ?? 50), BUTTON_POS_BOUNDS.minY, BUTTON_POS_BOUNDS.maxY)),
-      width: Math.round(clampNumber(Number(btn.width ?? 54), BUTTON_SIZE_BOUNDS.minW, 180)),
-      height: Math.round(clampNumber(Number(btn.height ?? 42), BUTTON_SIZE_BOUNDS.minH, 120)),
+      width: Math.round(clampNumber(Number(btn.width ?? 54), BUTTON_SIZE_BOUNDS.minW, BUTTON_SIZE_BOUNDS.maxW)),
+      height: Math.round(clampNumber(Number(btn.height ?? 42), BUTTON_SIZE_BOUNDS.minH, BUTTON_SIZE_BOUNDS.maxH)),
     };
   }
 
@@ -161,24 +166,75 @@ export function applyOrientationLayoutToButton(btn, orientation, patch = {}) {
       clampNumber(
         patch.width !== undefined ? Number(patch.width) : current.width,
         BUTTON_SIZE_BOUNDS.minW,
-        180
+        BUTTON_SIZE_BOUNDS.maxW
       )
     ),
     height: Math.round(
       clampNumber(
         patch.height !== undefined ? Number(patch.height) : current.height,
         BUTTON_SIZE_BOUNDS.minH,
-        120
+        BUTTON_SIZE_BOUNDS.maxH
       )
     ),
   };
 
   btn.layouts[orient] = next;
+  if (btn.syncOrientationSize && btn.layouts[other]) {
+    btn.layouts[other] = {
+      ...btn.layouts[other],
+      width: next.width,
+      height: next.height,
+    };
+  }
   btn.xPct = next.xPct;
   btn.yPct = next.yPct;
   btn.width = next.width;
   btn.height = next.height;
   return next;
+}
+
+/**
+ * Toggle whether a button shares the same width & height across portrait and landscape.
+ * Enabling immediately syncs both orientations (and top-level width/height) to the active
+ * orientation's current size while preserving independent portrait/landscape positions.
+ */
+export function setButtonSyncOrientationSize(btn, orientation, enabled, currentGeom = null) {
+  if (!btn || typeof btn !== 'object') return null;
+  const orient = orientation === 'portrait' ? 'portrait' : 'landscape';
+  const nextEnabled = Boolean(enabled);
+  const geom = currentGeom || resolveButtonGeometryForOrientation(btn, orient);
+  const width = Math.round(
+    clampNumber(
+      Number.isFinite(Number(geom?.width)) ? Number(geom.width) : Number(btn.width ?? 54),
+      BUTTON_SIZE_BOUNDS.minW,
+      BUTTON_SIZE_BOUNDS.maxW
+    )
+  );
+  const height = Math.round(
+    clampNumber(
+      Number.isFinite(Number(geom?.height)) ? Number(geom.height) : Number(btn.height ?? 42),
+      BUTTON_SIZE_BOUNDS.minH,
+      BUTTON_SIZE_BOUNDS.maxH
+    )
+  );
+
+  btn.syncOrientationSize = nextEnabled;
+  if (nextEnabled) {
+    btn.width = width;
+    btn.height = height;
+    if (btn.layouts && typeof btn.layouts === 'object' && !Array.isArray(btn.layouts)) {
+      for (const dir of ORIENTATION_OPTIONS) {
+        if (btn.layouts[dir] && typeof btn.layouts[dir] === 'object') {
+          btn.layouts[dir] = {
+            ...btn.layouts[dir],
+            width,
+            height,
+          };
+        }
+      }
+    }
+  }
+  return { syncOrientationSize: nextEnabled, width, height };
 }
 
 export function resolveFabPositionForOrientation(state, orientation = 'landscape') {
@@ -293,8 +349,9 @@ function tryPackPortraitRows(movable, fixedRects, viewportW, viewportH, safeArea
       return a.xPct - b.xPct;
     })
     .map((item) => {
-      const w = scaleDimensionForCompact(item.width, scale, 36);
-      const h = scaleDimensionForCompact(item.height, scale, 32);
+      const effScale = item.syncOrientationSize ? 1 : scale;
+      const w = scaleDimensionForCompact(item.width, effScale, 36);
+      const h = scaleDimensionForCompact(item.height, effScale, 32);
       const isSquare = item.width === item.height;
       const side = isSquare ? Math.max(w, h) : 0;
       return {
@@ -409,8 +466,9 @@ function tryPackLandscapeWings(movable, fixedRects, viewportW, viewportH, safeAr
   const maxBottom = Math.min(viewportH - safeBottom - 8, viewportH * (BUTTON_POS_BOUNDS.maxY / 100));
 
   const scaled = movable.map((item) => {
-    const w = scaleDimensionForCompact(item.width, scale, 36);
-    const h = scaleDimensionForCompact(item.height, scale, 32);
+    const effScale = item.syncOrientationSize ? 1 : scale;
+    const w = scaleDimensionForCompact(item.width, effScale, 36);
+    const h = scaleDimensionForCompact(item.height, effScale, 32);
     const isSquare = item.width === item.height;
     const side = isSquare ? Math.max(w, h) : 0;
     return {
@@ -495,6 +553,7 @@ export function resolveNonOverlappingLayout(
   const resolved = buttons.map((btn) => ({
     id: btn.id,
     ...resolveButtonGeometryForOrientation(btn, orient),
+    syncOrientationSize: Boolean(btn.syncOrientationSize),
     autoAdjusted: false,
   }));
 
@@ -552,7 +611,13 @@ export function autoArrangeButtonsForOrientation(buttons = [], options = {}) {
 export function isEssentialKeyboardButton(btn) {
   if (!btn || typeof btn !== 'object') return false;
   if (btn.keepAboveKeyboard) return true;
-  return btn.type === 'action' && (btn.action === 'soft_keyboard' || btn.action === 'clipboard_sync');
+  return (
+    btn.type === 'action' &&
+    (btn.action === 'soft_keyboard' ||
+      btn.action === 'clipboard_sync' ||
+      btn.action === 'clipboard_copy' ||
+      btn.action === 'clipboard_paste')
+  );
 }
 
 export function classifySoftKeyboardBehavior(
@@ -955,7 +1020,7 @@ export function adjustTemplateForPlatform(tpl, hostPlatform = '') {
   const isMac = normalized === 'macos' || normalized === 'darwin';
   if (
     tpl?.type === 'macro' &&
-    tpl?.label === '全选复制' &&
+    tpl?.templateId === 'select_all_copy' &&
     Array.isArray(tpl.macroSteps) &&
     !isMac
   ) {
@@ -967,4 +1032,107 @@ export function adjustTemplateForPlatform(tpl, hostPlatform = '') {
     };
   }
   return tpl;
+}
+
+export const DOCK_POS_BOUNDS = Object.freeze({ minX: 1, maxX: 99, minY: 10, maxY: 90 });
+
+export function clampDockPosition(xPct, yPct, fallbackX = 98, fallbackY = 50) {
+  const rx = Number(xPct);
+  const ry = Number(yPct);
+  return {
+    xPct: roundTenth(clampNumber(Number.isFinite(rx) ? rx : fallbackX, DOCK_POS_BOUNDS.minX, DOCK_POS_BOUNDS.maxX)),
+    yPct: roundTenth(clampNumber(Number.isFinite(ry) ? ry : fallbackY, DOCK_POS_BOUNDS.minY, DOCK_POS_BOUNDS.maxY)),
+  };
+}
+
+export function resolveDockVisualEdge(xPct) {
+  const x = Number(xPct);
+  if (!Number.isFinite(x) || x >= 93) return 'right';
+  if (x <= 7) return 'left';
+  return 'float';
+}
+
+export function computeDraggedDockPosition(origX, origY, dxPx, dyPx, viewportW, viewportH) {
+  const vw = Math.max(1, Number(viewportW) || 1);
+  const vh = Math.max(1, Number(viewportH) || 1);
+  let nextX = Number(origX) + (Number(dxPx) / vw) * 100;
+  const nextY = Number(origY) + (Number(dyPx) / vh) * 100;
+  const edgeSnapPct = Math.min(6, (26 / vw) * 100);
+  if (nextX <= edgeSnapPct) nextX = 2;
+  else if (nextX >= 100 - edgeSnapPct) nextX = 98;
+  return clampDockPosition(nextX, nextY);
+}
+
+export function computeDockAutoColumns(buttonCount, viewportW = 1280) {
+  const count = Math.max(1, Number(buttonCount) || 1);
+  if (Number(viewportW) < 480) return Math.min(count, 3);
+  if (count <= 5) return count;
+  if (count <= 8) return 4;
+  return 5;
+}
+
+export function computeDockTrayPlacement({
+  dockX = 98,
+  dockY = 50,
+  buttonCount = 4,
+  viewportW = 1280,
+  viewportH = 720,
+} = {}) {
+  const vw = Math.max(280, Number(viewportW) || 1280);
+  const vh = Math.max(280, Number(viewportH) || 720);
+  const cols = computeDockAutoColumns(buttonCount, vw);
+  const rows = Math.max(1, Math.ceil(Math.max(1, buttonCount) / cols));
+  const estW = Math.min(vw - 44, cols * 60 + Math.max(0, cols - 1) * 6);
+  const estH = Math.min(vh - 96, rows * 38 + Math.max(0, rows - 1) * 6);
+  const edge = resolveDockVisualEdge(dockX);
+  const anchorX = (clampNumber(dockX, 1, 99) / 100) * vw;
+  const anchorY = (clampNumber(dockY, 10, 90) / 100) * vh;
+
+  const preferLeft = edge === 'right' || (edge === 'float' && anchorX >= vw * 0.5);
+  const gap = edge === 'float' ? 42 : 48;
+  let side = preferLeft ? 'left' : 'right';
+  let x = preferLeft ? anchorX - gap - estW : anchorX + gap;
+  if (preferLeft && x < 10 && anchorX + gap + estW <= vw - 10) {
+    side = 'right';
+    x = anchorX + gap;
+  } else if (!preferLeft && x + estW > vw - 10 && anchorX - gap - estW >= 10) {
+    side = 'left';
+    x = anchorX - gap - estW;
+  }
+  const pos = clampPanelCoords(x, anchorY - estH / 2, estW, estH, vw, vh, 10);
+  return { side, cols, x: pos.x, y: pos.y };
+}
+
+export function groupProfileButtonsByDock(profile) {
+  const pinned = [];
+  const byDock = new Map();
+  const docks = Array.isArray(profile?.docks) ? profile.docks : [];
+  for (const d of docks) {
+    if (d && d.id) byDock.set(d.id, []);
+  }
+  const buttons = Array.isArray(profile?.buttons) ? profile.buttons : [];
+  for (const btn of buttons) {
+    if (!btn || typeof btn !== 'object') continue;
+    if (btn.dockId && byDock.has(btn.dockId)) {
+      byDock.get(btn.dockId).push(btn);
+    } else {
+      pinned.push(btn);
+    }
+  }
+  return { pinned, byDock };
+}
+
+export function partitionProfileButtons(buttons = []) {
+  const pinned = [];
+  const drawer = [];
+  if (!Array.isArray(buttons)) return { pinned, drawer };
+  for (const btn of buttons) {
+    if (!btn || typeof btn !== 'object') continue;
+    if (btn.dockId || btn.placement === 'drawer') {
+      drawer.push(btn);
+    } else {
+      pinned.push(btn);
+    }
+  }
+  return { pinned, drawer };
 }

@@ -155,6 +155,10 @@ namespace web_files {
     api_result_t
     set_default_dir(std::string_view raw_dir);
 
+    // Resolve and validate a destination without changing the active upload directory.
+    api_result_t
+    prepare_default_dir(std::string_view raw_dir) const;
+
     /**
      * @brief Seed initial configured default directory from loaded config without mutating disk until needed.
      */
@@ -239,8 +243,6 @@ namespace web_files {
     std::filesystem::path
     ensure_default_dir() const;
     bool
-    is_within_root(const std::filesystem::path &canonical_target) const;
-    bool
     is_blocked_relative_path(const std::filesystem::path &rel_path) const;
     bool
     is_blocked_dynamic_path(const std::filesystem::path &canonical_target) const;
@@ -262,7 +264,10 @@ namespace web_files {
       std::error_code &ec
     ) const;
     std::size_t
-    prune_expired_locked(std::chrono::steady_clock::time_point now);
+    prune_expired_locked(
+      std::chrono::steady_clock::time_point now,
+      std::vector<std::filesystem::path> &temps_to_remove
+    );
     static void
     remove_temp_file(const std::filesystem::path &temp_path);
 

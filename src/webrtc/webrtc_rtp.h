@@ -5,9 +5,11 @@
 #pragma once
 
 // standard includes
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -131,20 +133,6 @@ namespace webrtc {
   constexpr int kWebRtcOversizedIdrMaxBackoffSteps = 3;
   /// Maximum duration a temporary oversized-IDR bitrate backoff may stay active before auto-restore.
   constexpr std::chrono::milliseconds kWebRtcOversizedIdrBackoffTimeout {3000};
-
-  /**
-   * @brief Compute the exact number of RTP packets `create_video_rtp_packetizer` will emit
-   *        for a single video frame (`data`, `size`) without heap allocation.
-   *
-   * Matches libdatachannel's H264RtpPacketizer / H265RtpPacketizer (Annex-B NALU split +
-   * balanced FU fragmentation) and AV1RtpPacketizer (TemporalUnit OBU + SequenceHeader caching).
-   */
-  [[nodiscard]] std::size_t count_video_rtp_packets(
-    video_codec_e codec,
-    const std::uint8_t *data,
-    std::size_t size,
-    int packetsize
-  ) noexcept;
 
   struct oversized_idr_action_t {
     bool drop_oversized_idr = false;
@@ -342,6 +330,26 @@ namespace webrtc {
   );
 
   /**
+   * @brief ITU-T H.273 CICP color-space descriptor for the WebRTC color-space RTP header extension.
+   */
+  struct rtp_color_space_t {
+    std::uint8_t primaries = 1;  ///< 1=BT.709, 9=BT.2020, 12=SMPTE432 (Display P3 D65)
+    std::uint8_t transfer = 1;  ///< 1=BT.709, 13=sRGB/P3, 14=BT.2020-10bit, 16=PQ, 18=HLG
+    std::uint8_t matrix = 1;  ///< 1=BT.709, 9=BT.2020-NCL
+    bool full_range = false;  ///< true=Full (RangeID 2), false=Limited (RangeID 1)
+    bool operator==(const rtp_color_space_t &) const = default;
+  };
+
+  /**
+   * @brief Stamp or insert a 1-byte RTP header extension for color-space (4 bytes) in-place.
+   */
+  bool stamp_color_space_extension(
+    std::vector<std::byte> &rtp_packet,
+    std::uint8_t ext_id,
+    const rtp_color_space_t &color_space
+  );
+
+  /**
    * @brief Stamp or insert a 1-byte RTP header extension for SDR BT.709 color-space (4 bytes) in-place.
    */
   bool stamp_color_space_extension(
@@ -409,10 +417,29 @@ namespace webrtc {
   };
 
   /**
-   * @brief Lightweight RFC 4588 RTX retransmit cache with per-sequence cooldown.
+   * @brief Unified RFC 4588 RTX retransmit cache with per-sequence cooldown and optional bounded paced NACK queue.
+   *
+   * Supports both immediate `build_rtx()` (used on Windows / unit tests) and paced generation-tracked
+   * NACK queuing (`enqueue_nack()` / `take_nack()` / `finish_nack()`) backed by a single ring history
+   * buffer that reuses slot capacities without per-packet heap reallocations.
    */
   class rtx_cache_t {
   public:
+    using time_point = std::chrono::steady_clock::time_point;
+
+    enum class enqueue_result_e {
+      queued,
+      duplicate,
+      dropped,
+      miss,
+    };
+
+    struct queued_packet_t {
+      std::uint16_t seq = 0;
+      std::uint64_t generation = 0;
+      std::vector<std::byte> data;
+    };
+
     explicit rtx_cache_t(
       std::size_t capacity = 512,
       std::chrono::milliseconds cooldown = std::chrono::milliseconds(30)
@@ -420,8 +447,18 @@ namespace webrtc {
 
     void store(
       std::uint16_t orig_seq,
+      const std::vector<std::byte> &rtp_packet
+    );
+
+    void store(
+      std::uint16_t orig_seq,
+      std::vector<std::byte> &&rtp_packet
+    );
+
+    void store(
+      std::uint16_t orig_seq,
       std::vector<std::byte> rtp_packet,
-      std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now()
+      std::chrono::steady_clock::time_point now
     );
 
     std::optional<std::vector<std::byte>> build_rtx(
@@ -435,6 +472,48 @@ namespace webrtc {
     );
 
     /**
+     * @brief Retire all pending/prior-generation NACKs (e.g. on IDR recovery or backlog drop).
+     */
+    void reset_queue(bool accepting);
+
+    /**
+     * @brief Enqueue a NACKed sequence number for paced transmission, enforcing dedup, cooldown, and wire budget.
+     */
+    enqueue_result_e enqueue_nack(
+      std::uint16_t seq,
+      std::uint64_t rate_bps,
+      time_point now,
+      std::size_t max_queued_packets = 1024,
+      std::chrono::milliseconds queue_budget = std::chrono::milliseconds(32)
+    );
+
+    /**
+     * @brief Pop the next unexpired NACK request and build its RFC 4588 RTX packet (assigning `rtx_seq` at dequeue).
+     */
+    std::optional<queued_packet_t> take_nack(
+      time_point now,
+      bool encapsulate,
+      std::uint8_t pt,
+      std::uint32_t ssrc,
+      std::uint16_t &rtx_seq,
+      std::chrono::milliseconds queue_budget = std::chrono::milliseconds(32)
+    );
+
+    /**
+     * @brief Release the in-flight reservation for a dequeued NACK packet and record its send timestamp on success.
+     */
+    void finish_nack(const queued_packet_t &packet, bool sent, time_point now);
+
+    static std::size_t nack_chunk_budget(
+      std::uint64_t rate_bps,
+      std::size_t target_chunk_bytes = 32 * 1024
+    ) noexcept;
+
+    [[nodiscard]] bool nack_queue_empty() const noexcept {
+      return !pending_nacks_.load(std::memory_order_relaxed);
+    }
+
+    /**
      * @brief Encapsulate an original RTP packet into an RFC 4588 RTX packet with 2-byte big-endian OSN.
      */
     static std::optional<std::vector<std::byte>> encapsulate_rfc4588(
@@ -444,17 +523,37 @@ namespace webrtc {
       std::uint16_t rtx_seq
     );
 
+    std::atomic<std::uint64_t> nacks_queued {0};
+    std::atomic<std::uint64_t> nacks_duplicate {0};
+    std::atomic<std::uint64_t> nacks_dropped {0};
+
   private:
     struct entry_t {
       std::uint16_t seq = 0;
+      std::uint64_t generation = 0;
       std::vector<std::byte> packet;
       std::chrono::steady_clock::time_point last_retransmit {};
       bool valid = false;
+      bool reserved = false;
     };
+
+    struct request_t {
+      std::uint16_t seq = 0;
+      std::size_t bytes = 0;
+      time_point at {};
+    };
+
+    void expire_nacks(time_point now, std::chrono::milliseconds queue_budget);
+    void pop_nack();
 
     std::size_t capacity_;
     std::chrono::milliseconds cooldown_;
     std::vector<entry_t> slots_;
+    std::deque<request_t> requests_;
+    std::size_t queued_bytes_ = 0;
+    std::uint64_t generation_ = 1;
+    bool accepting_ = true;
+    std::atomic<bool> pending_nacks_ {false};
   };
 
   using rtx_packet_cache_t = rtx_cache_t;
@@ -468,6 +567,8 @@ namespace webrtc {
     std::uint8_t payload_type = 96;
     int packetsize = 1200;
     std::uint8_t playout_delay_ext_id = 0;
+    std::uint16_t playout_delay_min_10ms = 0;
+    std::uint16_t playout_delay_max_10ms = 0;
     std::uint8_t mid_ext_id = 0;
     std::string mid;
   };
@@ -483,7 +584,17 @@ namespace webrtc {
   video_rtp_packetizer_t create_video_rtp_packetizer(const video_rtp_packetizer_config_t &cfg);
 
   /**
-   * @brief Packetize a single Annex-B video access unit into RTP packets at `rtp_timestamp`.
+   * @brief Packetize an already-allocated Annex-B/AV1 video access unit message into RTP packets without extra frame copy.
+   */
+  rtc::message_vector packetize_video_frame(
+    rtc::RtpPacketizer &packetizer,
+    std::uint8_t payload_type,
+    std::uint32_t rtp_timestamp,
+    rtc::message_ptr frame_msg
+  );
+
+  /**
+   * @brief Packetize a single Annex-B/AV1 video access unit into RTP packets at `rtp_timestamp`.
    */
   rtc::message_vector packetize_video_frame(
     rtc::RtpPacketizer &packetizer,

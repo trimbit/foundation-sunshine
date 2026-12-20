@@ -2,29 +2,37 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
+import { effectScope, ref } from '../../src_assets/common/play/node_modules/vue/index.mjs';
+import { createDefaultPlayForm } from '../../src_assets/common/play/src/play_settings.js';
+import { createStreamState, useStreamSession } from '../../src_assets/common/play/src/use_stream_session.js';
 import { fileURLToPath } from 'node:url';
 import {
   CLIENT_ID_STORAGE_KEY,
   WebRtcStreamSession,
   buildOfferPayload,
-  evaluateRuntimeDecoderStall,
   getOrCreateClientId,
+  jitterTargetForMode,
   normalizeHostDisplays,
   normalizeServerCapabilities,
   preferVideoCodec,
-  resolveJitterBufferTarget,
   resolveStatsPollingIntervalMs,
   setCsrfHeadersProvider,
   waitForIceGathering,
 } from '../../src_assets/common/play/src/webrtc_session.js';
-import { StreamInputHandler } from '../../src_assets/common/play/src/input_handler.js';
-import { WebGlVideoRenderer } from '../../src_assets/common/play/src/webgl_renderer.js';
+import {
+  StreamInputHandler,
+  createInitialTouchState,
+} from '../../src_assets/common/play/src/input_handler.js';
+import {
+  WebGlVideoRenderer,
+  computeVideoContentRect,
+  shouldBypassWebGlForVideoProfile,
+} from '../../src_assets/common/play/src/webgl_renderer.js';
 
 test('resolveStatsPollingIntervalMs adapts between 1Hz active and 5s idle', () => {
-  assert.equal(resolveStatsPollingIntervalMs({ uiVisible: true, abrActive: false, jitterMode: 'ultra' }), 1000);
-  assert.equal(resolveStatsPollingIntervalMs({ uiVisible: false, abrActive: true, jitterMode: 'ultra' }), 1000);
-  assert.equal(resolveStatsPollingIntervalMs({ uiVisible: false, abrActive: false, jitterMode: 'balanced' }), 1000);
-  assert.equal(resolveStatsPollingIntervalMs({ uiVisible: false, abrActive: false, jitterMode: 'ultra' }), 5000);
+  assert.equal(resolveStatsPollingIntervalMs({ uiVisible: true, abrActive: false }), 1000);
+  assert.equal(resolveStatsPollingIntervalMs({ uiVisible: false, abrActive: true }), 1000);
+  assert.equal(resolveStatsPollingIntervalMs({ uiVisible: false, abrActive: false }), 5000);
 });
 
 test('WebRtcStreamSession enforces SCTP maxMessageSize & bufferedAmount on control JSON', () => {
@@ -50,78 +58,11 @@ test('WebRtcStreamSession enforces SCTP maxMessageSize & bufferedAmount on contr
   assert.equal(sent.length, 1);
 });
 
-test('resolveJitterBufferTarget elevates balanced buffer on zero-loss RTT spikes and holds for clean window', () => {
-  // Baseline clean 10ms RTT settles to 20ms after hold window.
-  let state = resolveJitterBufferTarget({
-    jitterMode: 'balanced',
-    lossPct: 0,
-    rttMs: 10,
-    jitterMs: 1,
-    baselineRttMs: null,
-    now: 1000,
-    cleanSinceMs: null,
-  });
-  assert.equal(state.nextBaselineRttMs, 10);
-  assert.equal(state.targetMs, null);
-
-  state = resolveJitterBufferTarget({
-    jitterMode: 'balanced',
-    lossPct: 0,
-    rttMs: 10,
-    jitterMs: 1,
-    baselineRttMs: state.nextBaselineRttMs,
-    now: 4100,
-    cleanSinceMs: state.nextCleanSinceMs,
-  });
-  assert.equal(state.targetMs, 20);
-
-  // Sudden Wi-Fi scan RTT spike (10ms -> 70ms) with 0% loss raises balanced target above 20ms.
-  const spike = resolveJitterBufferTarget({
-    jitterMode: 'balanced',
-    lossPct: 0,
-    rttMs: 70,
-    jitterMs: 1,
-    baselineRttMs: state.nextBaselineRttMs,
-    now: 4600,
-    cleanSinceMs: state.nextCleanSinceMs,
-  });
-  assert.ok(spike.targetMs >= 50 && spike.targetMs <= 60, `expected elevated target, got ${spike.targetMs}`);
-  assert.equal(spike.nextCleanSinceMs, null);
-
-  // Returning to 10ms RTT holds elevated buffer during the 3s clean window, then relaxes back to 20ms.
-  const recoverEarly = resolveJitterBufferTarget({
-    jitterMode: 'balanced',
-    lossPct: 0,
-    rttMs: 10,
-    jitterMs: 1,
-    baselineRttMs: spike.nextBaselineRttMs,
-    now: 5100,
-    cleanSinceMs: spike.nextCleanSinceMs,
-  });
-  assert.equal(recoverEarly.targetMs, null);
-
-  const recoverSettled = resolveJitterBufferTarget({
-    jitterMode: 'balanced',
-    lossPct: 0,
-    rttMs: 10,
-    jitterMs: 1,
-    baselineRttMs: recoverEarly.nextBaselineRttMs,
-    now: 8200,
-    cleanSinceMs: recoverEarly.nextCleanSinceMs,
-  });
-  assert.equal(recoverSettled.targetMs, 20);
-
-  // Ultra mode keeps 0ms when loss is 0% even on RTT spike.
-  const ultraSpike = resolveJitterBufferTarget({
-    jitterMode: 'ultra',
-    lossPct: 0,
-    rttMs: 70,
-    jitterMs: 1,
-    baselineRttMs: 10,
-    now: 4000,
-    cleanSinceMs: 500,
-  });
-  assert.equal(ultraSpike.targetMs, 0);
+test('jitterTargetForMode maps 3-tier modes declaratively (ultra=0, balanced=20, smooth=auto)', () => {
+  assert.equal(jitterTargetForMode('ultra'), 0);
+  assert.equal(jitterTargetForMode('balanced'), 20);
+  assert.equal(jitterTargetForMode('smooth'), 'auto');
+  assert.equal(jitterTargetForMode('unknown'), 0);
 });
 
 test('WebRtcStreamSession disconnect({ beacon: true }) uses keepalive fetch with CSRF header', async () => {
@@ -251,12 +192,42 @@ test('StreamInputHandler handles touchcancel without synthetic clicks and preser
   assert.equal(sent.length, 0);
   assert.equal(shortcuts.length, 0);
 
-  // mouseup must release held mouse button even within 500ms of lastTouchTime
+  // Touch state resets cleanly via single createInitialTouchState() helper
+  assert.deepEqual(handler.touch, createInitialTouchState());
+
+  // PointerEvent mouse input works immediately after touch/pen (0ms delay, no 500ms mouse-swallow hack)
   handler.pressedMouseButtons.add(1);
-  handler.lastTouchTime = performance.now();
-  handler._handleMouseUp({ button: 0, preventDefault() {} });
+  handler._onPointerUp({ pointerType: 'mouse', button: 0, clientX: 500, clientY: 250, preventDefault() {} });
   assert.equal(handler.pressedMouseButtons.size, 0);
   assert.equal(sent.length, 1);
+
+  // Real mouse pointerdown works immediately after touch while touch pointerdown & emulated touch mouse events are ignored
+  sent.length = 0;
+  const prevDoc = globalThis.document;
+  globalThis.document = { activeElement: handler.targetEl };
+  try {
+    handler._onPointerDown({ pointerType: 'touch', button: 0, clientX: 500, clientY: 250, preventDefault() {} });
+    handler._handleMouseDown({
+      button: 0,
+      clientX: 500,
+      clientY: 250,
+      sourceCapabilities: { firesTouchEvents: true },
+      preventDefault() {},
+    });
+    assert.equal(sent.length, 0, 'emulated touch mouse events and touch pointerdowns must not fire mouse clicks');
+    handler._onPointerDown({ pointerType: 'mouse', button: 0, clientX: 500, clientY: 250, preventDefault() {} });
+    assert.equal(sent.length, 1, 'real mouse pointerdown must fire immediately without 500ms touch cooldown');
+    handler._onPointerUp({ pointerType: 'mouse', button: 0, clientX: 500, clientY: 250, preventDefault() {} });
+  } finally {
+    if (prevDoc === undefined) delete globalThis.document;
+    else globalThis.document = prevDoc;
+  }
+
+  // Unified trackpadSensitivity clamping matches play_settings [0.6, 3.0]
+  handler.updateOptions({ trackpadSensitivity: 0.1 });
+  assert.equal(handler.options.trackpadSensitivity, 0.6);
+  handler.updateOptions({ trackpadSensitivity: 9.0 });
+  assert.equal(handler.options.trackpadSensitivity, 3.0);
 
   // Pen pressure=0 maps to 0.01 (not 0.5) and rotation stays strictly in 0..359
   sent.length = 0;
@@ -412,6 +383,164 @@ test('WebRtcStreamSession.ensureVideoPlayback falls back to muted play on autopl
   assert.equal(mutedCallbackCount, 1);
 });
 
+test('WebRtcStreamSession.ensureVideoPlayback does not mute audio on AbortError or non-autoplay errors', async () => {
+  for (const errName of ['AbortError', 'NotSupportedError', '']) {
+    let mutedCallbackCount = 0;
+    let playAttempts = 0;
+    const session = new WebRtcStreamSession({
+      onAutoplayMuted: () => {
+        mutedCallbackCount += 1;
+      },
+    });
+    const videoEl = {
+      srcObject: { id: 'stream-abort' },
+      muted: false,
+      play() {
+        playAttempts += 1;
+        const err = new Error(`Simulated ${errName || 'unknown'} error`);
+        err.name = errName;
+        return Promise.reject(err);
+      },
+    };
+    session.videoEl = videoEl;
+    const ok = await session.ensureVideoPlayback();
+    assert.equal(ok, false);
+    assert.equal(playAttempts, 1, `should not retry muted play on ${errName || 'empty error name'}`);
+    assert.equal(videoEl.muted, false, `must keep audio unmuted on ${errName || 'empty error name'}`);
+    assert.equal(mutedCallbackCount, 0);
+  }
+});
+
+test('shouldBypassWebGlForVideoProfile bypasses 8-bit WebGL2 for 10-bit, HDR, and BT.2020 profiles', () => {
+  assert.equal(shouldBypassWebGlForVideoProfile(null), false);
+  assert.equal(shouldBypassWebGlForVideoProfile({ bitDepth: 8, colorSpace: 'bt709', hdrMode: 'sdr' }), false);
+  assert.equal(shouldBypassWebGlForVideoProfile({ bitDepth: 8, colorSpace: 'p3', hdrMode: 'sdr' }), false);
+  assert.equal(shouldBypassWebGlForVideoProfile({ bitDepth: 10, colorSpace: 'bt709', hdrMode: 'sdr' }), true);
+  assert.equal(shouldBypassWebGlForVideoProfile({ bitDepth: 8, colorSpace: 'bt2020', hdrMode: 'sdr' }), true);
+  assert.equal(shouldBypassWebGlForVideoProfile({ bitDepth: 8, colorSpace: 'bt709', hdrMode: 'pq' }), true);
+  assert.equal(shouldBypassWebGlForVideoProfile({ bitDepth: 10, colorSpace: 'bt2020', hdrMode: 'hlg' }), true);
+});
+
+function createTestStream(t, { hasTurnRelay = false } = {}) {
+  const scope = effectScope();
+  const state = createStreamState();
+  const noop = () => {};
+  const form = { ...createDefaultPlayForm(), backgroundFpsMode: 'hidden', enableAbr: false };
+  const previousDocument = globalThis.document;
+  globalThis.document = { hasFocus: () => true };
+  t.after(() => {
+    scope.stop();
+    if (previousDocument === undefined) delete globalThis.document;
+    else globalThis.document = previousDocument;
+  });
+  const stream = scope.run(() => useStreamSession({
+    streamState: state, form, serverConfig: { hasTurnRelay, capabilities: {} },
+    showHudToast: noop, closeActiveDrawer: noop, clampHudPosition: noop,
+    stageRef: ref(null), hudState: ref('expanded'),
+    isUnmounted: () => false, isStatsUiVisible: ref(false), videoRef: ref(null),
+    errorMsg: ref(''), warningMsg: ref(''), activeDrawer: ref(null), customOverlayRef: ref(null),
+    customButtonsEditing: ref(false), hudKeysOpen: ref(false), hudEdgeHidden: ref(false),
+    viewportCtx: {
+      effectiveVideoFitMode: ref('contain'), windowResolution: ref({ width: 1280, height: 720 }),
+      viewport: {}, keyboardLiftY: ref(0), syncBaselineViewportHeight: noop,
+      syncWindowMetrics: noop, resetViewportState: noop,
+    },
+    displaysCtx: { resetDisplayState: noop, refreshHostDisplays: noop }, clipboardController: { resetSessionState: noop },
+    clearFileOfferDownloadTimers: noop, resetClipboardFileOffersMuted: noop,
+    dismissClipboardFileOffer: noop, resetStickyMods: noop, loadConfig: noop,
+  }));
+  t.after(() => stream.disposeSession());
+  return { stream, state, form };
+}
+
+test('disconnect cancels TURN refresh and ignores late callbacks from the old session', async (t) => {
+  const { stream, state } = createTestStream(t, { hasTurnRelay: true });
+  let signal;
+  t.mock.method(globalThis, 'fetch', async (_url, init) => {
+    signal = init.signal;
+    return new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason)));
+  });
+  const pending = stream.startStream();
+  const old = stream.getSession();
+  assert.equal(state.phase.value, 'starting');
+  await stream.disconnectStream();
+  assert.equal(signal.aborted, true);
+  assert.equal((await pending).ok, false);
+  old.callbacks.onStreamReady();
+  assert.equal(state.phase.value, 'idle');
+  assert.equal(stream.getSession(), null);
+});
+
+test('stream readiness and background FPS follow host events, including a rejected cap', async (t) => {
+  const { stream, state, form } = createTestStream(t);
+  t.mock.method(WebRtcStreamSession.prototype, 'connect', async () => ({ negotiated: { fps: 60 } }));
+  t.mock.method(StreamInputHandler.prototype, 'attach', () => {});
+  t.mock.method(StreamInputHandler.prototype, 'detach', () => {});
+  const connected = await stream.startStream();
+  assert.equal(connected.ok, true, connected.error);
+  const session = stream.getSession();
+  session.callbacks.onStateChange('connected');
+  assert.equal(state.phase.value, 'waiting');
+
+  const sent = [];
+  session.sendControlJson = (msg) => { sent.push(msg); return true; };
+  document.visibilityState = 'hidden';
+  session.callbacks.onChannelReady('control');
+  const caps = () => sent.filter((message) => message.type === 'set_fps_cap').map((msg) => msg.fps);
+  assert.deepEqual(caps(), [10]);
+  session._handleControlMessage('{"type":"fps_cap","fps":10,"ok":false}');
+  session.callbacks.onStreamReady();
+  assert.equal(state.phase.value, 'streaming');
+  assert.deepEqual(caps(), [10, 10]);
+  session._handleControlMessage('{"type":"fps_cap","fps":10,"ok":true}');
+  document.visibilityState = 'visible';
+  stream.onVisibilityChange();
+  assert.deepEqual(caps(), [10, 10, 0]);
+
+  stream.toggleLiveAbr(true);
+  assert.ok(!form.enableAbr);
+  session._handleControlMessage('{"type":"abr","enabled":true}');
+  assert.equal(form.enableAbr, true);
+
+  // When ABR adjusts bitrate below form.bitrateMbps, a failed manual bitrate send rolls back to host-confirmed Mbps.
+  form.bitrateMbps = 40;
+  session._handleControlMessage('{"type":"bitrate","ok":true,"bitrateKbps":12000,"reason":"abr"}');
+  assert.equal(stream.liveBitrateMbps.value, 12);
+  session.sendControlJson = () => false;
+  stream.liveBitrateMbps.value = 80;
+  stream.commitLiveBitrate();
+  assert.equal(stream.liveBitrateMbps.value, 12);
+  assert.equal(form.bitrateMbps, 40);
+
+  await stream.disconnectStream();
+  assert.equal(state.phase.value, 'idle');
+});
+
+test('fetchWebRtcConfig works without AbortSignal.any/timeout and forwards external abort', async (t) => {
+  const { fetchWebRtcConfig } = await import('../../src_assets/common/play/src/webrtc_session.js');
+  const prevAny = AbortSignal.any;
+  const prevTimeout = AbortSignal.timeout;
+  AbortSignal.any = undefined;
+  AbortSignal.timeout = undefined;
+  t.after(() => {
+    AbortSignal.any = prevAny;
+    AbortSignal.timeout = prevTimeout;
+  });
+
+  let capturedSignal;
+  t.mock.method(globalThis, 'fetch', async (_url, init) => {
+    capturedSignal = init.signal;
+    return new Promise((_, reject) => capturedSignal.addEventListener('abort', () => reject(capturedSignal.reason)));
+  });
+
+  const controller = new AbortController();
+  const req = fetchWebRtcConfig(controller.signal);
+  assert.equal(capturedSignal.aborted, false);
+  controller.abort(new Error('cancelled'));
+  assert.equal(capturedSignal.aborted, true);
+  await assert.rejects(req, /cancelled/);
+});
+
 test('waitForIceGathering settles early on usable candidates without waiting full timeout', async () => {
   const createMockPc = () => {
     const listeners = new Map();
@@ -543,6 +672,13 @@ test('getOrCreateClientId persists stable UUID and buildOfferPayload forwards us
 });
 
 test('normalizeServerCapabilities respects explicit capabilities and falls back safely on legacy configs', () => {
+  const defaultVideoCaps = {
+    displayP3: true,
+    hdr: false,
+    tenBit: { h264: false, hevc: false, av1: false },
+    yuv444: { h264: false, hevc: false, av1: false },
+    tenBitYuv444: { h264: false, hevc: false, av1: false },
+  };
   // Explicit capabilities from new backend (Windows)
   assert.deepEqual(
     normalizeServerCapabilities({
@@ -567,6 +703,8 @@ test('normalizeServerCapabilities respects explicit capabilities and falls back 
       mic: true,
       clipboard: false,
       fileTransfer: true,
+      ...defaultVideoCaps,
+      displayP3: false,
     }
   );
 
@@ -584,6 +722,7 @@ test('normalizeServerCapabilities respects explicit capabilities and falls back 
       mic: false,
       clipboard: true,
       fileTransfer: true,
+      ...defaultVideoCaps,
     }
   );
 
@@ -602,6 +741,8 @@ test('normalizeServerCapabilities respects explicit capabilities and falls back 
       mic: true,
       clipboard: false,
       fileTransfer: true,
+      ...defaultVideoCaps,
+      displayP3: false,
     }
   );
 
@@ -618,6 +759,8 @@ test('normalizeServerCapabilities respects explicit capabilities and falls back 
       mic: false,
       clipboard: false,
       fileTransfer: true,
+      ...defaultVideoCaps,
+      displayP3: false,
     }
   );
 });
@@ -696,7 +839,8 @@ test('PlayApp.vue wires upgraded HUD, QuickSettings toolbar tab, CustomButtons v
 
   // Portrait split control-zone wiring
   assert.ok(playAppSrc.includes("'play-stage-portrait-split': isPortraitSplitActive"));
-  assert.match(playAppSrc, /form\.portraitSplitLayout/);
+  const viewportSrc = fs.readFileSync(path.join(PLAY_DIR, 'use_stage_viewport.js'), 'utf8');
+  assert.match(viewportSrc, /form\.portraitSplitLayout/);
   assert.ok(playAppSrc.includes('.play-stage-portrait-split .play-viewport'));
 });
 
@@ -761,11 +905,11 @@ test('PlayHudBar floats attachments out-of-flow for bottom flip-up and CustomBut
     'play-hud-wrapper-bottom must not flex-reverse the wrapper and push the pill off-screen'
   );
 
-  const toolbarSrc = fs.readFileSync(path.join(PLAY_DIR, 'CustomButtonsToolbar.vue'), 'utf8');
+  const editorSrc = fs.readFileSync(path.join(PLAY_DIR, 'CustomButtonsEditor.vue'), 'utf8');
   assert.match(
-    toolbarSrc,
-    /@media\s*\(max-width:\s*768px\)\s*\{[\s\S]*?\.cb-edit-bar\s*\{[\s\S]*?top:\s*max\(58px,\s*calc\(env\(safe-area-inset-top,\s*0px\)\s*\+\s*56px\)\);/,
-    'Mobile .cb-edit-bar must clear the 45px mobile HUD pill cleanly'
+    editorSrc,
+    /@media\s*\(max-width:\s*768px\)\s*\{[\s\S]*?\.cb-top-toolbar\s*\{[\s\S]*?top:\s*max\(60px,\s*calc\(env\(safe-area-inset-top\)\s*\+\s*52px\)\);/,
+    'Mobile .cb-top-toolbar must clear the 45px mobile HUD pill cleanly'
   );
 });
 
@@ -796,23 +940,23 @@ test('Custom buttons editor and streaming stage block accidental browser page zo
     'Touch-device .cb-textarea must use font-size >= 16px to prevent iOS focus auto-zoom'
   );
 
-  const playAppSrc = fs.readFileSync(path.join(PLAY_DIR, 'PlayApp.vue'), 'utf8');
+  const viewportSrc = fs.readFileSync(path.join(PLAY_DIR, 'use_stage_viewport.js'), 'utf8');
   assert.ok(
-    playAppSrc.includes("addEventListener('gesturestart', onStreamingGesture, { passive: false })"),
-    'PlayApp must block Safari gesturestart zoom during streaming'
+    viewportSrc.includes("addEventListener('gesturestart', onGesture, { passive: false, signal })"),
+    'useStageViewport must block Safari gesturestart zoom during streaming with AbortController cleanup'
   );
   assert.ok(
-    playAppSrc.includes("addEventListener('touchmove', onStreamingMultiTouchMove, { passive: false })"),
-    'PlayApp must block multi-touch browser pinch zoom during streaming'
+    viewportSrc.includes("addEventListener('touchmove', onMultiTouchMove, { passive: false, signal })"),
+    'useStageViewport must block multi-touch browser pinch zoom during streaming with AbortController cleanup'
   );
   assert.ok(
-    playAppSrc.includes("addEventListener('wheel', onStreamingPinchWheel, { passive: false })"),
-    'PlayApp must block ctrl+wheel trackpad pinch zoom during streaming'
+    viewportSrc.includes("addEventListener('wheel', onPinchWheel, { passive: false, signal })"),
+    'useStageViewport must block ctrl+wheel trackpad pinch zoom during streaming with AbortController cleanup'
   );
   assert.ok(
-    playAppSrc.includes("viewportMeta.setAttribute('content', buildStreamingViewportContent(") &&
-      playAppSrc.includes("viewportMeta.setAttribute('content', defaultViewportContent)"),
-    'PlayApp must lock viewport meta while streaming and restore on disconnect'
+    viewportSrc.includes("viewportMeta.setAttribute('content', buildStreamingViewportContent(") &&
+      viewportSrc.includes("viewportMeta.setAttribute('content', defaultViewportContent)"),
+    'useStageViewport must lock viewport meta while streaming and restore on disconnect'
   );
   const macPlayHtmlPath = path.join(PLAY_DIR, '..', 'play.html');
   const winIndexHtmlPath = path.join(PLAY_DIR, '..', 'index.html');
@@ -930,7 +1074,8 @@ test('WebRtcStreamSession deduplicates jitterBufferTarget writes and isolates mu
 
 test('First displayed frame confirms startup even if control opens later; disconnect cancels it', async () => {
   for (const frameFirst of [true, false]) {
-    const session = new WebRtcStreamSession();
+    let ready = 0;
+    const session = new WebRtcStreamSession({ onStreamReady: () => ready++ });
     let render;
     const sent = [];
     session.closed = false;
@@ -941,10 +1086,12 @@ test('First displayed frame confirms startup even if control opens later; discon
     session._watchFirstFrame();
     if (frameFirst) render();
     assert.deepEqual(sent, []);
+    assert.equal(ready, 0);
     session.controlChannel.readyState = 'open';
     session._confirmFirstFrame();
     if (!frameFirst) render();
     assert.deepEqual(sent, ['first_frame']);
+    assert.equal(ready, 1);
     await session.disconnect({ notifyServer: false });
     render();
     assert.deepEqual(sent, ['first_frame']);
@@ -979,11 +1126,14 @@ test('WebRtcStreamSession syncs runtime jitterMode and avoids idle telemetry int
   assert.equal(session.jitterMode, 'ultra');
   assert.equal(session.statsIntervalMs, 5000);
 
-  // Runtime switch to balanced updates session.jitterMode, applies 20ms target immediately, and switches to 1s polling.
-  session.setJitterMode('balanced');
+  // Runtime switch to balanced updates session.jitterMode, applies 20ms target immediately, and keeps 5s idle polling.
+  session.setStatsPollingMode({ jitterMode: 'balanced' });
   assert.equal(session.jitterMode, 'balanced');
-  assert.equal(session.statsIntervalMs, 1000);
+  assert.equal(session.statsIntervalMs, 5000);
   assert.deepEqual(jitterWrites, [20]);
+  session._startStatsLoop();
+  assert.equal(session.statsIntervalMs, 5000);
+  session._stopStatsLoop();
 
   // Switching back to ultra via setStatsPollingMode applies 0ms target and returns to 5s idle polling.
   session.setStatsPollingMode({ uiVisible: false, abrActive: false, jitterMode: 'ultra' });
@@ -992,27 +1142,32 @@ test('WebRtcStreamSession syncs runtime jitterMode and avoids idle telemetry int
   assert.deepEqual(jitterWrites, [20, 0]);
 
   // Idle 5s polling must send telemetry on every tick even with negative timer jitter (e.g. 4990ms elapsed).
+  const statsSentCount = () => sentControl.filter((m) => m.type === 'stats').length;
+  assert.deepEqual(
+    sentControl.filter((m) => m.type === 'set_jitter_mode').map((m) => m.mode),
+    ['balanced', 'ultra']
+  );
   const origPerfNow = performance.now.bind(performance);
   let fakeNow = 10_000;
   performance.now = () => fakeNow;
   try {
     await session._pollStats();
-    assert.equal(sentControl.length, 1);
+    assert.equal(statsSentCount(), 1);
 
     fakeNow += 4990;
     await session._pollStats();
-    assert.equal(sentControl.length, 2, 'idle 5s poll with slight negative jitter must not skip to 10s');
+    assert.equal(statsSentCount(), 2, 'idle 5s poll with slight negative jitter must not skip to 10s');
 
     // Active 1s polling without ABR throttles telemetry to ~5s with jitter tolerance.
     session.setStatsPollingMode({ uiVisible: true, abrActive: false, jitterMode: 'ultra' });
     assert.equal(session.statsIntervalMs, 1000);
     fakeNow += 2000;
     await session._pollStats();
-    assert.equal(sentControl.length, 2, 'active non-ABR telemetry should stay throttled before ~5s');
+    assert.equal(statsSentCount(), 2, 'active non-ABR telemetry should stay throttled before ~5s');
 
     fakeNow += 2800; // total 4800ms since last telemetry (within 250ms jitter tolerance)
     await session._pollStats();
-    assert.equal(sentControl.length, 3, 'active non-ABR telemetry should fire within 250ms jitter tolerance of 5s');
+    assert.equal(statsSentCount(), 3, 'active non-ABR telemetry should fire within 250ms jitter tolerance of 5s');
   } finally {
     performance.now = origPerfNow;
   }
@@ -1089,7 +1244,8 @@ test('Play overlay architecture uses a single stacking root, pointer-events pass
   assert.ok(playAppSrc.includes('play-overlay-root-safari'));
   assert.ok(playAppSrc.includes('disablepictureinpicture'));
   assert.ok(playAppSrc.includes('disableremoteplayback'));
-  assert.ok(playAppSrc.includes('hudEdgeHidden.value = false;'));
+  const streamSrc = fs.readFileSync(path.join(PLAY_DIR, 'use_stream_session.js'), 'utf8');
+  assert.ok(streamSrc.includes('hudEdgeHidden.value = false;'));
 
   const drawerSrc = fs.readFileSync(path.join(PLAY_DIR, 'PlayDrawer.vue'), 'utf8');
   assert.match(drawerSrc, /\.play-shell-drawer\s*\{[\s\S]*?pointer-events:\s*auto;/);
@@ -1105,8 +1261,9 @@ test('Play overlay architecture uses a single stacking root, pointer-events pass
   // Verify scattered translate3d/translateZ(0) band-aids have been removed from overlay subcomponents.
   for (const file of [
     'PlayHudBar.vue',
+    'PlayHudPopovers.vue',
     'CustomButtonsOverlay.vue',
-    'CustomButtonsToolbar.vue',
+    'CustomButtonsEditor.vue',
     'CustomButtonsInspector.vue',
     'CustomButtonsPaletteDrawer.vue',
     'CustomButtonsProfilePanel.vue',
@@ -1208,526 +1365,30 @@ test('preferVideoCodec orders AV1/HEVC/H264 ahead of video/rtx and rest across a
   }
 });
 
-test('evaluateRuntimeDecoderStall enforces preconditions, static desktop safety, stall detection, and 2000ms cooldown', () => {
-  const baseSample = {
-    firstFrameReady: true,
-    visible: true,
-    paused: false,
-    healthy: true,
-    hasRvfc: true,
-    lastRvfcMs: 950,
-    packetsReceived: 100,
-    framesDecoded: 20,
-  };
-
-  // 1. Anchor baseline at t=1000
-  let evalRes = evaluateRuntimeDecoderStall(undefined, { ...baseSample, now: 1000 });
-  assert.equal(evalRes.triggerIdr, false);
-  assert.equal(evalRes.nextState.windowStartMs, 1000);
-
-  // 2. Strict preconditions reset baseline so resume after idle/hidden/paused/unhealthy never triggers
-  for (const override of [
-    { firstFrameReady: false },
-    { visible: false },
-    { paused: true },
-    { healthy: false },
-  ]) {
-    const anchored = evaluateRuntimeDecoderStall(undefined, { ...baseSample, now: 1000 });
-    const blocked = evaluateRuntimeDecoderStall(anchored.nextState, {
-      ...baseSample,
-      ...override,
-      now: 1700,
-      packetsReceived: 180,
-      framesDecoded: 20,
-    });
-    assert.equal(blocked.triggerIdr, false);
-    assert.equal(blocked.nextState.windowStartMs, null);
-    assert.equal(blocked.nextState.prevPacketsReceived, null);
-
-    // Resuming immediately after must re-anchor baseline instead of triggering on stale delta
-    const resumed = evaluateRuntimeDecoderStall(blocked.nextState, {
-      ...baseSample,
-      now: 1800,
-      packetsReceived: 220,
-      framesDecoded: 20,
-    });
-    assert.equal(resumed.triggerIdr, false);
-    assert.equal(resumed.nextState.windowStartMs, 1800);
-  }
-
-  // 3. Static desktop safety: trickle packets (< 30 per 700ms window) advance baseline and never accumulate
-  let state = evaluateRuntimeDecoderStall(undefined, {
-    ...baseSample,
-    now: 1000,
-    packetsReceived: 100,
-    framesDecoded: 20,
-  }).nextState;
-  for (let i = 1; i <= 4; i += 1) {
-    evalRes = evaluateRuntimeDecoderStall(state, {
-      ...baseSample,
-      now: 1000 + i * 700,
-      packetsReceived: 100 + i * 15, // +15 packets per window, 60 total across 2.8s
-      framesDecoded: 20,
-    });
-    assert.equal(evalRes.triggerIdr, false);
-    assert.equal(evalRes.nextState.windowStartMs, 1000 + i * 700);
-    assert.equal(evalRes.nextState.prevPacketsReceived, 100 + i * 15);
-    state = evalRes.nextState;
-  }
-
-  // 4. Healthy stream (dFrames > 0 and rVFC ticked inside window) does not trigger
-  state = evaluateRuntimeDecoderStall(undefined, {
-    ...baseSample,
-    now: 1000,
-    packetsReceived: 200,
-    framesDecoded: 30,
-  }).nextState;
-  evalRes = evaluateRuntimeDecoderStall(state, {
-    ...baseSample,
-    now: 1700,
-    lastRvfcMs: 1650,
-    packetsReceived: 260,
-    framesDecoded: 72,
-  });
-  assert.equal(evalRes.triggerIdr, false);
-  assert.equal(evalRes.nextState.windowStartMs, 1700);
-
-  // 5. Window < 600ms waits without dropping baseline; > 2500ms or decreasing counters re-anchor
-  evalRes = evaluateRuntimeDecoderStall(evalRes.nextState, {
-    ...baseSample,
-    now: 2100, // 400ms < 600ms
-    packetsReceived: 310,
-    framesDecoded: 72,
-  });
-  assert.equal(evalRes.triggerIdr, false);
-  assert.equal(evalRes.nextState.windowStartMs, 1700);
-
-  const staleGap = evaluateRuntimeDecoderStall(evalRes.nextState, {
-    ...baseSample,
-    now: 4500, // 2800ms > 2500ms
-    packetsReceived: 400,
-    framesDecoded: 72,
-  });
-  assert.equal(staleGap.triggerIdr, false);
-  assert.equal(staleGap.nextState.windowStartMs, 4500);
-
-  const counterReset = evaluateRuntimeDecoderStall(staleGap.nextState, {
-    ...baseSample,
-    now: 5200,
-    packetsReceived: 10,
-    framesDecoded: 1,
-  });
-  assert.equal(counterReset.triggerIdr, false);
-  assert.equal(counterReset.nextState.windowStartMs, 5200);
-
-  // 6. Stalled decoder (dPackets >= 30 with dFrames === 0) triggers IDR and enforces 2000ms cooldown
-  state = evaluateRuntimeDecoderStall(undefined, {
-    ...baseSample,
-    hasRvfc: false,
-    lastRvfcMs: null,
-    now: 10_000,
-    packetsReceived: 500,
-    framesDecoded: 100,
-  }).nextState;
-
-  const firstTrigger = evaluateRuntimeDecoderStall(state, {
-    ...baseSample,
-    hasRvfc: false,
-    lastRvfcMs: null,
-    now: 10_700,
-    packetsReceived: 530, // exactly 30 packets
-    framesDecoded: 100,
-  });
-  assert.equal(firstTrigger.triggerIdr, true);
-  assert.equal(firstTrigger.nextState.lastWatchdogIdrMs, 10_700);
-
-  // 700ms and 1400ms later: blocked by 2000ms cooldown
-  const cool1 = evaluateRuntimeDecoderStall(firstTrigger.nextState, {
-    ...baseSample,
-    hasRvfc: false,
-    lastRvfcMs: null,
-    now: 11_400,
-    packetsReceived: 580,
-    framesDecoded: 100,
-  });
-  assert.equal(cool1.triggerIdr, false);
-  assert.equal(cool1.reason, 'cooldown');
-
-  const cool2 = evaluateRuntimeDecoderStall(cool1.nextState, {
-    ...baseSample,
-    hasRvfc: false,
-    lastRvfcMs: null,
-    now: 12_100,
-    packetsReceived: 630,
-    framesDecoded: 100,
-  });
-  assert.equal(cool2.triggerIdr, false);
-  assert.equal(cool2.reason, 'cooldown');
-
-  // At t=12_800 (2100ms after 10_700), single-window rvfcStalled while dFrames > 0 is held pending
-  // to avoid false IDR storms on transient presentation jitter; a 2nd consecutive stalled window triggers IDR.
-  const firstRvfcPending = evaluateRuntimeDecoderStall(cool2.nextState, {
-    ...baseSample,
-    hasRvfc: true,
-    lastRvfcMs: 12_100, // <= windowStartMs (12_100) => rvfcStalled
-    now: 12_800,
-    packetsReceived: 675,
-    framesDecoded: 110,
-  });
-  assert.equal(firstRvfcPending.triggerIdr, false);
-  assert.equal(firstRvfcPending.reason, 'rvfc_stall_pending');
-  assert.equal(firstRvfcPending.rvfcStalled, true);
-  assert.equal(firstRvfcPending.nextState.rvfcStallStreak, 1);
-
-  const secondTrigger = evaluateRuntimeDecoderStall(firstRvfcPending.nextState, {
-    ...baseSample,
-    hasRvfc: true,
-    lastRvfcMs: 12_100, // still <= windowStartMs (12_800) => 2nd consecutive rvfcStalled window
-    now: 13_500,
-    packetsReceived: 720,
-    framesDecoded: 120,
-  });
-  assert.equal(secondTrigger.triggerIdr, true);
-  assert.equal(secondTrigger.reason, 'rvfc_stalled');
-  assert.equal(secondTrigger.rvfcStalled, true);
-  assert.equal(secondTrigger.nextState.rvfcStallStreak, 0);
-  assert.equal(secondTrigger.nextState.lastWatchdogIdrMs, 13_500);
-});
-
-test('WebRtcStreamSession decoder watchdog skips getStats on healthy rVFC, respects preconditions, triggers IDR with cooldown, and cleans up on disconnect', async () => {
+test('WebRtcStreamSession detects decoder stalls inside single _pollStats loop with preconditions, static desktop safety, and 2000ms cooldown', async () => {
   const prevDoc = globalThis.document;
   const origPerfNow = performance.now.bind(performance);
   let fakeNow = 1000;
   performance.now = () => fakeNow;
 
-  const docListeners = new Map();
-  const mockDoc = {
-    visibilityState: 'visible',
-    addEventListener(type, fn) {
-      if (!docListeners.has(type)) docListeners.set(type, new Set());
-      docListeners.get(type).add(fn);
-    },
-    removeEventListener(type, fn) {
-      docListeners.get(type)?.delete(fn);
-    },
-    emit(type) {
-      for (const fn of docListeners.get(type) || []) fn();
-    },
-  };
+  const mockDoc = { visibilityState: 'visible' };
   globalThis.document = mockDoc;
 
   const session = new WebRtcStreamSession();
-  let nextRvfcId = 1;
-  const pendingRvfc = new Map();
-  const cancelledRvfcIds = [];
-  const videoListeners = new Map();
   const sentControl = [];
-  let getStatsCalls = 0;
-  let currentPackets = 100;
-  let currentFrames = 1;
-
-  try {
-    session.closed = false;
-    session.remoteStream = {};
-    session.videoEl = {
-      paused: false,
-      requestVideoFrameCallback(cb) {
-        const id = nextRvfcId++;
-        pendingRvfc.set(id, cb);
-        return id;
-      },
-      cancelVideoFrameCallback(id) {
-        cancelledRvfcIds.push(id);
-        pendingRvfc.delete(id);
-      },
-      addEventListener(type, fn) {
-        if (!videoListeners.has(type)) videoListeners.set(type, new Set());
-        videoListeners.get(type).add(fn);
-      },
-      removeEventListener(type, fn) {
-        videoListeners.get(type)?.delete(fn);
-      },
-    };
-    session.pc = {
-      connectionState: 'connected',
-      iceConnectionState: 'connected',
-      async getStats() {
-        getStatsCalls += 1;
-        return new Map([
-          [
-            'inbound-video',
-            {
-              type: 'inbound-rtp',
-              kind: 'video',
-              packetsReceived: currentPackets,
-              framesDecoded: currentFrames,
-            },
-          ],
-        ]);
-      },
-    };
-    session.controlChannel = {
-      readyState: 'open',
-      close() {},
-      send(raw) {
-        sentControl.push(JSON.parse(raw));
-      },
-    };
-
-    // Before first frame ready, watchdog poll must do nothing
-    await session._pollDecoderWatchdog();
-    assert.equal(getStatsCalls, 0);
-
-    // First frame completes startup and starts watchdog + continuous rVFC loop
-    session._watchFirstFrame();
-    assert.equal(pendingRvfc.size, 1);
-    const firstCb = [...pendingRvfc.values()][0];
-    pendingRvfc.clear();
-    firstCb();
-    assert.equal(session._firstFrameReady, true);
-    assert.notEqual(session._watchdogTimer, null);
-    assert.equal(docListeners.get('visibilitychange')?.size, 1);
-    assert.equal(videoListeners.get('pause')?.size, 1);
-    assert.equal(pendingRvfc.size, 1);
-    assert.deepEqual(sentControl.map((m) => m.type), ['first_frame']);
-
-    // Healthy rVFC playback is one-shot (does NOT re-arm per frame!) and skips getStats() on poll
-    fakeNow += 400;
-    const frameCb = [...pendingRvfc.values()][0];
-    pendingRvfc.clear();
-    frameCb();
-    assert.equal(pendingRvfc.size, 0, 'one-shot rVFC must not re-arm on every rendered frame');
-    fakeNow += 300;
-    await session._pollDecoderWatchdog();
-    assert.equal(getStatsCalls, 0);
-    assert.equal(pendingRvfc.size, 1, 'watchdog poll re-arms a single one-shot rVFC probe for next window');
-
-    // Preconditions: hidden page cancels rVFC & resets baseline; paused/unhealthy skips getStats
-    mockDoc.visibilityState = 'hidden';
-    mockDoc.emit('visibilitychange');
-    assert.equal(pendingRvfc.size, 0);
-    assert.ok(cancelledRvfcIds.length >= 1);
-    await session._pollDecoderWatchdog();
-    assert.equal(getStatsCalls, 0);
-
-    mockDoc.visibilityState = 'visible';
-    mockDoc.emit('visibilitychange');
-    assert.equal(pendingRvfc.size, 1);
-
-    session.videoEl.paused = true;
-    await session._pollDecoderWatchdog();
-    assert.equal(getStatsCalls, 0);
-    session.videoEl.paused = false;
-
-    session.pc.iceConnectionState = 'disconnected';
-    await session._pollDecoderWatchdog();
-    assert.equal(getStatsCalls, 0);
-    session.pc.iceConnectionState = 'connected';
-
-    // Static desktop: rVFC goes quiet, but packetsReceived < 30 across 700ms windows -> no IDR
-    fakeNow += 700;
-    await session._pollDecoderWatchdog(); // anchors baseline at packets=100, frames=1
-    assert.equal(getStatsCalls, 1);
-
-    fakeNow += 700;
-    currentPackets = 112;
-    await session._pollDecoderWatchdog();
-    assert.equal(getStatsCalls, 2);
-    assert.equal(sentControl.filter((m) => m.type === 'idr').length, 0);
-
-    // Decoder silent hang: +45 packets over 700ms with dFrames === 0 -> triggers IDR
-    fakeNow += 700;
-    currentPackets = 157;
-    await session._pollDecoderWatchdog();
-    assert.equal(sentControl.filter((m) => m.type === 'idr').length, 1);
-
-    // Within 2000ms cooldown: does NOT spam IDR
-    fakeNow += 700;
-    currentPackets = 210;
-    await session._pollDecoderWatchdog();
-    fakeNow += 700;
-    currentPackets = 260;
-    await session._pollDecoderWatchdog();
-    assert.equal(sentControl.filter((m) => m.type === 'idr').length, 1);
-
-    // After 2000ms cooldown: triggers second IDR
-    fakeNow += 700; // +2100ms since first IDR
-    currentPackets = 310;
-    await session._pollDecoderWatchdog();
-    assert.equal(sentControl.filter((m) => m.type === 'idr').length, 2);
-
-    // disconnect() tears down timer, rVFC, and listeners cleanly
-    await session.disconnect({ notifyServer: false });
-    assert.equal(session._watchdogTimer, null);
-    assert.equal(pendingRvfc.size, 0);
-    assert.equal(docListeners.get('visibilitychange')?.size || 0, 0);
-    assert.equal(videoListeners.get('pause')?.size || 0, 0);
-  } finally {
-    await session.disconnect({ notifyServer: false });
-    performance.now = origPerfNow;
-    if (prevDoc === undefined) delete globalThis.document;
-    else globalThis.document = prevDoc;
-  }
-});
-
-test('WebRtcStreamSession watchdog handles loadeddata fallback, rvfcStalled with advancing dFrames, and in-flight disconnect guards', async () => {
-  const origPerfNow = performance.now.bind(performance);
-  let fakeNow = 5000;
-  performance.now = () => fakeNow;
-
-  const session = new WebRtcStreamSession();
-  const sentControl = [];
-  const videoListeners = new Map();
-  let resolveStats = null;
-  let getStatsCalls = 0;
-  let packets = 200;
-  let frames = 20;
-  let deferNextStats = false;
-
-  try {
-    session.closed = false;
-    session.remoteStream = {};
-    // No requestVideoFrameCallback -> uses loadeddata fallback
-    session.videoEl = {
-      paused: false,
-      addEventListener(type, fn) {
-        if (!videoListeners.has(type)) videoListeners.set(type, new Set());
-        videoListeners.get(type).add(fn);
-      },
-      removeEventListener(type, fn) {
-        videoListeners.get(type)?.delete(fn);
-      },
-    };
-    session.pc = {
-      connectionState: 'connected',
-      iceConnectionState: 'connected',
-      getStats() {
-        getStatsCalls += 1;
-        if (deferNextStats) {
-          return new Promise((resolve) => {
-            resolveStats = () =>
-              resolve(
-                new Map([
-                  [
-                    'v',
-                    {
-                      type: 'inbound-rtp',
-                      kind: 'video',
-                      packetsReceived: packets,
-                      framesDecoded: frames,
-                    },
-                  ],
-                ])
-              );
-          });
-        }
-        return Promise.resolve(
-          new Map([
-            [
-              'v',
-              {
-                type: 'inbound-rtp',
-                kind: 'video',
-                packetsReceived: packets,
-                framesDecoded: frames,
-              },
-            ],
-          ])
-        );
-      },
-    };
-    session.controlChannel = {
-      readyState: 'open',
-      close() {},
-      send(raw) {
-        sentControl.push(JSON.parse(raw));
-      },
-    };
-
-    session._watchFirstFrame();
-    assert.equal(videoListeners.get('loadeddata')?.size, 1);
-    for (const fn of videoListeners.get('loadeddata') || []) fn();
-    assert.equal(session._firstFrameReady, true);
-    assert.notEqual(session._watchdogTimer, null);
-
-    // Anchor baseline, then healthy decode (dFrames > 0, no rVFC) -> no IDR
-    await session._pollDecoderWatchdog();
-    fakeNow += 700;
-    packets += 40;
-    frames += 20;
-    await session._pollDecoderWatchdog();
-    assert.equal(sentControl.filter((m) => m.type === 'idr').length, 0);
-
-    // Stalled decode (dFrames === 0, no rVFC) -> triggers IDR
-    fakeNow += 700;
-    packets += 40;
-    await session._pollDecoderWatchdog();
-    assert.equal(sentControl.filter((m) => m.type === 'idr').length, 1);
-
-    // When rVFC exists and stopped before windowStartMs while framesDecoded still advances,
-    // require 2 consecutive stalled windows before triggering IDR (prevents false IDR on transient hiccups).
-    session.videoEl.requestVideoFrameCallback = () => 1;
-    session._lastRvfcMs = fakeNow - 1000;
-    fakeNow += 2000;
-    await session._pollDecoderWatchdog(); // >2500ms gap re-anchors baseline at fakeNow
-    fakeNow += 700;
-    packets += 40;
-    frames += 15; // 1st stalled presentation window -> pending, no IDR yet
-    await session._pollDecoderWatchdog();
-    assert.equal(sentControl.filter((m) => m.type === 'idr').length, 1);
-
-    fakeNow += 700;
-    packets += 40;
-    frames += 15; // 2nd consecutive stalled presentation window -> triggers IDR
-    await session._pollDecoderWatchdog();
-    assert.equal(sentControl.filter((m) => m.type === 'idr').length, 2);
-
-    // Concurrent getStats guard and disconnect while getStats() is in-flight
-    fakeNow += 2100;
-    await session._pollDecoderWatchdog(); // re-anchor
-    deferNextStats = true;
-    const callsBefore = getStatsCalls;
-    fakeNow += 700;
-    packets += 50;
-    const p1 = session._pollDecoderWatchdog();
-    const p2 = session._pollDecoderWatchdog();
-    assert.equal(getStatsCalls, callsBefore + 1);
-    await session.disconnect({ notifyServer: false });
-    resolveStats();
-    await Promise.all([p1, p2]);
-    assert.equal(sentControl.filter((m) => m.type === 'idr').length, 2);
-  } finally {
-    await session.disconnect({ notifyServer: false });
-    performance.now = origPerfNow;
-  }
-});
-
-test('WebRtcStreamSession watchdog uses zero-hook getVideoPlaybackQuality fast path before falling back to getStats', async () => {
-  const origPerfNow = performance.now.bind(performance);
-  let fakeNow = 2000;
-  performance.now = () => fakeNow;
-
-  const session = new WebRtcStreamSession();
-  const sentControl = [];
-  let totalVideoFrames = 10;
-  let rvfcRegisters = 0;
-  let getStatsCalls = 0;
   let packets = 100;
   let frames = 10;
+  let rvfcCalls = 0;
 
   try {
     session.closed = false;
     session.remoteStream = {};
     session.videoEl = {
       paused: false,
-      getVideoPlaybackQuality() {
-        return { totalVideoFrames, droppedVideoFrames: 0 };
-      },
       requestVideoFrameCallback(cb) {
-        rvfcRegisters += 1;
-        // Fire only the initial first-frame callback synchronously on manual invocation below
+        rvfcCalls += 1;
         session._testFirstCb = cb;
-        return rvfcRegisters;
+        return rvfcCalls;
       },
       cancelVideoFrameCallback() {},
     };
@@ -1735,126 +1396,98 @@ test('WebRtcStreamSession watchdog uses zero-hook getVideoPlaybackQuality fast p
       connectionState: 'connected',
       iceConnectionState: 'connected',
       async getStats() {
-        getStatsCalls += 1;
         return new Map([
-          ['v', { type: 'inbound-rtp', kind: 'video', packetsReceived: packets, framesDecoded: frames }],
+          [
+            'v',
+            {
+              type: 'inbound-rtp',
+              kind: 'video',
+              timestamp: fakeNow,
+              packetsReceived: packets,
+              framesDecoded: frames,
+              bytesReceived: packets * 1200,
+            },
+          ],
         ]);
       },
     };
     session.controlChannel = {
       readyState: 'open',
+      bufferedAmount: 0,
       close() {},
       send(raw) {
         sentControl.push(JSON.parse(raw));
       },
     };
 
+    const idrCount = () => sentControl.filter((m) => m.type === 'idr').length;
+
+    // 1. First frame confirms startup once without spawning a second watchdog timer or rVFC probe loop
     session._watchFirstFrame();
-    assert.equal(rvfcRegisters, 1);
-    session._testFirstCb(); // triggers _startDecoderWatchdog()
-    // Watchdog sees getVideoPlaybackQuality() -> does NOT register any rVFC during steady playback
-    assert.equal(rvfcRegisters, 1);
+    assert.equal(rvfcCalls, 1);
+    session._testFirstCb();
+    assert.equal(session._firstFrameReady, true);
+    assert.equal(rvfcCalls, 1, 'no extra rVFC loop should be registered after first frame');
+    assert.equal(session._watchdogTimer, undefined);
+    assert.deepEqual(sentControl.map((m) => m.type), ['first_frame']);
 
-    for (let i = 0; i < 4; i += 1) {
-      fakeNow += 700;
-      totalVideoFrames += 42;
-      await session._pollDecoderWatchdog();
-    }
-    assert.equal(rvfcRegisters, 1, 'steady playback must register 0 additional rVFC callbacks');
-    assert.equal(getStatsCalls, 0, 'steady playback must skip getStats() completely');
+    // 2. Anchor baseline at t=1000, then static desktop (<30 packets) -> no IDR
+    await session._pollStats();
+    fakeNow += 1000;
+    packets += 15;
+    await session._pollStats();
+    assert.equal(idrCount(), 0);
 
-    // Playback freezes (totalVideoFrames stops advancing) while packets continue -> anchors then triggers IDR
-    fakeNow += 700;
+    // 3. Healthy decoding (+50 packets, +30 frames) -> no IDR
+    fakeNow += 1000;
+    packets += 50;
+    frames += 30;
+    await session._pollStats();
+    assert.equal(idrCount(), 0);
+
+    // 4. Stalled decoder (+45 packets, 0 frames) -> triggers IDR once and enforces 2000ms cooldown
+    fakeNow += 1000;
+    packets += 45;
+    await session._pollStats();
+    assert.equal(idrCount(), 1);
+
+    // Within 2000ms cooldown -> suppressed
+    fakeNow += 1000;
+    packets += 45;
+    await session._pollStats();
+    assert.equal(idrCount(), 1);
+
+    // Past 2000ms cooldown -> triggers second IDR
+    fakeNow += 1100;
+    packets += 45;
+    await session._pollStats();
+    assert.equal(idrCount(), 2);
+
+    // 5. Hidden/paused/unhealthy preconditions suppress stall IDR and prevent stale trigger on resume
+    mockDoc.visibilityState = 'hidden';
+    fakeNow += 2500;
     packets += 60;
-    await session._pollDecoderWatchdog(); // anchors baseline
-    assert.equal(getStatsCalls, 1);
-    assert.equal(sentControl.filter((m) => m.type === 'idr').length, 0);
+    await session._pollStats();
+    assert.equal(idrCount(), 2);
 
-    fakeNow += 700;
+    mockDoc.visibilityState = 'visible';
+    fakeNow += 1000;
     packets += 60;
-    await session._pollDecoderWatchdog(); // dPackets=60, dFrames=0 -> triggers IDR
-    assert.equal(getStatsCalls, 2);
-    assert.equal(sentControl.filter((m) => m.type === 'idr').length, 1);
+    await session._pollStats(); // previous sample was ineligible -> must not trigger immediately on resume
+    assert.equal(idrCount(), 2);
+
+    session.videoEl.paused = true;
+    fakeNow += 1000;
+    packets += 60;
+    await session._pollStats();
+    assert.equal(idrCount(), 2);
   } finally {
     await session.disconnect({ notifyServer: false });
     performance.now = origPerfNow;
+    if (prevDoc === undefined) delete globalThis.document;
+    else globalThis.document = prevDoc;
   }
 });
-
-test('Ultra jitter mode tolerates transient <0.5% loss, uses 4ms LAN floor, syncs audio receiver, and drains promptly from 5s idle polling', () => {
-  assert.equal(
-    resolveStatsPollingIntervalMs({ uiVisible: false, abrActive: false, jitterMode: 'ultra', jitterElevated: true }),
-    1000
-  );
-  assert.equal(
-    resolveStatsPollingIntervalMs({ uiVisible: false, abrActive: false, jitterMode: 'ultra', jitterElevated: false }),
-    5000
-  );
-
-  // Tiny transient loss (<0.5%) in ultra mode keeps 0ms target (no unnecessary 12ms LAN floor)
-  const tinyLoss = resolveJitterBufferTarget({
-    jitterMode: 'ultra',
-    lossPct: 0.2,
-    rttMs: 3,
-    jitterMs: 1,
-    baselineRttMs: 3,
-    now: 5000,
-    cleanSinceMs: 1000,
-  });
-  assert.equal(tinyLoss.targetMs, 0);
-
-  // Meaningful loss (>=0.5%) on a 3ms LAN elevates to 5ms (1.5*3 rounded, floor 4ms) instead of 12ms
-  const realLoss = resolveJitterBufferTarget({
-    jitterMode: 'ultra',
-    lossPct: 1.0,
-    rttMs: 3,
-    jitterMs: 1,
-    baselineRttMs: 3,
-    now: 6000,
-    cleanSinceMs: 1000,
-  });
-  assert.equal(realLoss.targetMs, 5);
-  assert.equal(realLoss.nextCleanSinceMs, null);
-
-  // Verify session syncs both video & audio receivers and switches idle 5s polling to 1s while elevated
-  const session = new WebRtcStreamSession();
-  const videoWrites = [];
-  const audioWrites = [];
-  const videoReceiver = {
-    track: { kind: 'video' },
-    set jitterBufferTarget(v) {
-      videoWrites.push(v);
-    },
-    get jitterBufferTarget() {
-      return videoWrites[videoWrites.length - 1];
-    },
-  };
-  const audioReceiver = {
-    track: { kind: 'audio' },
-    set jitterBufferTarget(v) {
-      audioWrites.push(v);
-    },
-    get jitterBufferTarget() {
-      return audioWrites[audioWrites.length - 1];
-    },
-  };
-  session.pc = { getReceivers: () => [videoReceiver, audioReceiver] };
-  session.setStatsPollingMode({ uiVisible: false, abrActive: false, jitterMode: 'ultra' });
-  assert.equal(session.statsIntervalMs, 5000);
-
-  session._updateJitterBufferTarget(1.0, 3, 1, 1000);
-  assert.deepEqual(videoWrites, [5]);
-  assert.deepEqual(audioWrites, [5]);
-  assert.equal(session.statsIntervalMs, 1000, 'elevated ultra jitter target must switch idle polling to 1s for timely drain');
-
-  // After clean hold window, both receivers return to 0ms and idle polling returns to 5s
-  session._updateJitterBufferTarget(0, 3, 1, 2000);
-  session._updateJitterBufferTarget(0, 3, 1, 5100);
-  assert.deepEqual(videoWrites, [5, 0]);
-  assert.deepEqual(audioWrites, [5, 0]);
-  assert.equal(session.statsIntervalMs, 5000);
-});
-
 test('normalizeHostDisplays and WebRtcStreamSession live display list control channel', () => {
   const normalized = normalizeHostDisplays(
     [
@@ -1915,54 +1548,67 @@ test('normalizeHostDisplays and WebRtcStreamSession live display list control ch
   assert.equal(receivedDisplays?.activeIndex, 1);
   assert.equal(receivedDisplays?.displays?.length, 2);
 
-  // Source wiring check: PlayApp refreshes displays on drawer open / control ready and never defaults activeDisplayIndex to 0
+  // Source wiring check: useHostDisplays + useStreamSession refresh displays on drawer open / control ready and never default activeDisplayIndex to 0
   const here = path.dirname(fileURLToPath(import.meta.url));
-  const playAppSrc = fs.readFileSync(
-    path.resolve(here, '../../src_assets/common/play/src/PlayApp.vue'),
+  const displaysSrc = fs.readFileSync(
+    path.resolve(here, '../../src_assets/common/play/src/use_host_displays.js'),
+    'utf8'
+  );
+  const streamSrc = fs.readFileSync(
+    path.resolve(here, '../../src_assets/common/play/src/use_stream_session.js'),
     'utf8'
   );
   const drawerSrc = fs.readFileSync(
     path.resolve(here, '../../src_assets/common/play/src/PlayQuickSettingsDrawer.vue'),
     'utf8'
   );
-  assert.match(playAppSrc, /const activeDisplayIndex = ref\(-1\)/);
-  assert.match(playAppSrc, /refreshHostDisplays\(\)/);
-  assert.match(playAppSrc, /onDisplaysChanged:/);
+  assert.match(displaysSrc, /const activeDisplayIndex = ref\(-1\)/);
+  assert.match(displaysSrc, /function refreshHostDisplays\(/);
+  assert.match(streamSrc, /onDisplaysChanged:/);
   assert.match(drawerSrc, /emit\('refresh-host-displays'\)/);
 });
 
 test('HUD live custom resolution and portrait split adaptation/no-lift wiring', () => {
   const playAppSrc = fs.readFileSync(path.join(PLAY_DIR, 'PlayApp.vue'), 'utf8');
+  const streamSrc = fs.readFileSync(path.join(PLAY_DIR, 'use_stream_session.js'), 'utf8');
+  const viewportSrc = fs.readFileSync(path.join(PLAY_DIR, 'use_stage_viewport.js'), 'utf8');
   const hudBarSrc = fs.readFileSync(path.join(PLAY_DIR, 'PlayHudBar.vue'), 'utf8');
+  const popoversSrc = fs.readFileSync(path.join(PLAY_DIR, 'PlayHudPopovers.vue'), 'utf8');
+  const resPickerSrc = fs.readFileSync(path.join(PLAY_DIR, 'PlayResolutionPicker.vue'), 'utf8');
   const drawerSrc = fs.readFileSync(path.join(PLAY_DIR, 'PlayQuickSettingsDrawer.vue'), 'utf8');
   const customizerSrc = fs.readFileSync(path.join(PLAY_DIR, 'HudCustomizerDrawer.vue'), 'utf8');
+  const customizerBodySrc = fs.readFileSync(path.join(PLAY_DIR, 'HudCustomizerBody.vue'), 'utf8');
 
   // 1. HUD free resolution setting button, popover, and live resize wiring
   assert.ok(hudBarSrc.includes("btnId === 'resolution'"));
-  assert.ok(hudBarSrc.includes("activePopover === 'resolution'"));
-  assert.ok(hudBarSrc.includes('submitCustomResolution'));
-  assert.ok(hudBarSrc.includes('swapCustomResolution'));
+  assert.ok(popoversSrc.includes("activePopover === 'resolution'"));
+  assert.ok(resPickerSrc.includes('submitCustom'));
+  assert.ok(resPickerSrc.includes('swapCustom'));
+  assert.ok(popoversSrc.includes('<PlayResolutionPicker'));
+  assert.ok(drawerSrc.includes('<PlayResolutionPicker'));
   assert.ok(hudBarSrc.includes("emit('apply-live-resolution'"));
   assert.ok(drawerSrc.includes("emit('apply-live-resolution'"));
-  assert.match(drawerSrc, /resolution:\s*Monitor/);
-  assert.match(customizerSrc, /resolution:\s*Monitor/);
+  assert.match(customizerBodySrc, /resolution:\s*Monitor/);
+  assert.ok(drawerSrc.includes('<HudCustomizerBody'));
+  assert.ok(customizerSrc.includes('<HudCustomizerBody'));
   assert.ok(playAppSrc.includes('@apply-live-resolution="applyLiveResolution"'));
   assert.ok(playAppSrc.includes('@fit-window-now="fitWindowNow"'));
   assert.ok(playAppSrc.includes(':window-resolution="windowResolution"'));
-  assert.match(playAppSrc, /function applyLiveResolution\(/);
+  assert.match(streamSrc, /function applyLiveResolution\(/);
 
   // 2. Portrait split suppresses keyboard lift
-  assert.match(playAppSrc, /portraitSplitActive:\s*isPortraitSplitActive\.value/);
+  assert.match(viewportSrc, /portraitSplitActive:\s*isPortraitSplitActive\.value/);
 
   // 3. Portrait split adapts windowResolution to top pane instead of reusing full portrait resolution
-  assert.match(playAppSrc, /portraitSplit:\s*isPortraitSplitViewport\.value/);
-  assert.match(playAppSrc, /measurePortraitSplitTopInset\(/);
-  assert.match(playAppSrc, /maybeResizeForCurrentWindow\(/);
+  assert.match(viewportSrc, /portraitSplit:\s*isPortraitSplitViewport\.value/);
+  assert.match(viewportSrc, /measurePortraitSplitTopInset\(/);
+  assert.match(viewportSrc, /maybeResizeForCurrentWindow\(/);
 });
 
 test('PlayHudBar clamps landscape pill overflow globally and gates Mac virtual key labels by host platform', () => {
   const hudBarSrc = fs.readFileSync(path.join(PLAY_DIR, 'PlayHudBar.vue'), 'utf8');
   const customizerSrc = fs.readFileSync(path.join(PLAY_DIR, 'HudCustomizerDrawer.vue'), 'utf8');
+  const customizerBodySrc = fs.readFileSync(path.join(PLAY_DIR, 'HudCustomizerBody.vue'), 'utf8');
   const drawerSrc = fs.readFileSync(path.join(PLAY_DIR, 'PlayQuickSettingsDrawer.vue'), 'utf8');
   const overlaySrc = fs.readFileSync(path.join(PLAY_DIR, 'CustomButtonsOverlay.vue'), 'utf8');
   const paletteSrc = fs.readFileSync(path.join(PLAY_DIR, 'CustomButtonsPaletteDrawer.vue'), 'utf8');
@@ -2008,9 +1654,10 @@ test('PlayHudBar clamps landscape pill overflow globally and gates Mac virtual k
   assert.ok(hudBarSrc.includes("isMacHost ? '⌘' : 'Win'"));
   assert.ok(hudBarSrc.includes('<template v-if="isMacHost">') && hudBarSrc.includes('>Ctrl</button>') && hudBarSrc.includes('>Win</button>'));
   assert.ok(hudBarSrc.includes('visibleCustomProfiles'));
-  assert.ok(customizerSrc.includes("isMacHost ? '⌘' : 'Win'"));
+  assert.ok(customizerBodySrc.includes("isMacHost ? '⌘' : 'Win'"));
+  assert.ok(customizerSrc.includes(':is-mac-host="isMacHost"'));
   assert.ok(drawerSrc.includes("isMacHost ? 'Ctrl ⇄ Cmd' : 'Ctrl ⇄ Win'"));
-  assert.ok(drawerSrc.includes("isMacHost ? '⌘' : 'Win'"));
+  assert.ok(drawerSrc.includes(':is-mac-host="isMacHost"'));
   assert.ok(drawerSrc.includes('visibleCustomProfiles'));
   assert.ok(overlaySrc.includes(':profiles="visibleProfiles"'));
   assert.ok(overlaySrc.includes(':host-platform="hostPlatform"'));
@@ -2020,4 +1667,122 @@ test('PlayHudBar clamps landscape pill overflow globally and gates Mac virtual k
   assert.ok(inspectorSrc.includes('getSymbolQuickPicksForPlatform(props.hostPlatform)'));
   assert.ok(playAppSrc.includes(':is-mac-host="isMacHost"'));
   assert.ok(playAppSrc.includes('isBuiltinProfileMismatchedForHost('));
+});
+
+test('3-tier jitterMode updates video receiver only, syncs deferred mode on DataChannel open, and notifies host', () => {
+  const sent = [];
+  const videoReceiver = { track: { kind: 'video' }, jitterBufferTarget: 0 };
+  const audioReceiver = { track: { kind: 'audio' }, jitterBufferTarget: 15 };
+  const sess = new WebRtcStreamSession({});
+  sess.pc = { getReceivers: () => [videoReceiver, audioReceiver] };
+  sess.controlChannel = {
+    readyState: 'connecting',
+    bufferedAmount: 0,
+    send(raw) {
+      sent.push(JSON.parse(raw));
+    },
+  };
+
+  // Pre-open switch updates video receiver immediately, leaves audio receiver untouched, and defers host sync
+  sess.setStatsPollingMode({ jitterMode: 'smooth' });
+  assert.equal(videoReceiver.jitterBufferTarget, null);
+  assert.equal(audioReceiver.jitterBufferTarget, 15, 'audio receiver must never be overwritten by video jitterMode');
+  assert.equal(sent.length, 0);
+
+  // When control DataChannel opens, deferred jitterMode syncs automatically
+  sess.controlChannel.readyState = 'open';
+  sess._syncHostJitterMode();
+  assert.deepEqual(sent.at(-1), { type: 'set_jitter_mode', mode: 'smooth' });
+
+  // Duplicate open sync is a no-op
+  sess._syncHostJitterMode();
+  assert.equal(sent.length, 1);
+
+  sess.setStatsPollingMode({ jitterMode: 'balanced' });
+  assert.equal(videoReceiver.jitterBufferTarget, 20);
+  assert.equal(audioReceiver.jitterBufferTarget, 15);
+  assert.deepEqual(sent.at(-1), { type: 'set_jitter_mode', mode: 'balanced' });
+
+  sess.setStatsPollingMode({ jitterMode: 'ultra' });
+  assert.equal(videoReceiver.jitterBufferTarget, 0);
+  assert.equal(audioReceiver.jitterBufferTarget, 15);
+  assert.deepEqual(sent.at(-1), { type: 'set_jitter_mode', mode: 'ultra' });
+
+  const offerPayload = buildOfferPayload({ jitterMode: 'smooth' }, 'v=0\r\n', { clientId: 'test-client-3tier' });
+  assert.equal(offerPayload.jitterMode, 'smooth');
+});
+
+test('Shared computeVideoContentRect drives cover/fill render dimensions in WebRtcStreamSession and avoids getComputedStyle in StreamInputHandler', async () => {
+  // 1. Pure shared helper across contain / cover / fill
+  const cContain = computeVideoContentRect(2000, 800, 1920, 1080, 'contain');
+  assert.ok(Math.abs(cContain.width - (800 * 16) / 9) < 0.5);
+  assert.ok(cContain.offsetX > 280);
+  const cCover = computeVideoContentRect(2000, 800, 1920, 1080, 'cover');
+  assert.equal(cCover.width, 2000);
+  assert.ok(Math.abs(cCover.height - (2000 * 9) / 16) < 0.5);
+  assert.ok(cCover.offsetY < 0);
+  assert.deepEqual(computeVideoContentRect(2000, 800, 1920, 1080, 'fill'), {
+    offsetX: 0,
+    offsetY: 0,
+    width: 2000,
+    height: 800,
+  });
+
+  // 2. WebRtcStreamSession._pollStats respects cover/fill via getVideoFitMode
+  let reportedStats = null;
+  let currentFit = 'cover';
+  const sess = new WebRtcStreamSession({
+    onStats: (s) => {
+      reportedStats = s;
+    },
+    getVideoFitMode: () => currentFit,
+  });
+  sess.videoEl = {
+    videoWidth: 1920,
+    videoHeight: 1080,
+    getBoundingClientRect: () => ({ width: 2000, height: 800 }),
+  };
+  sess._cachedVideoRect = { width: 2000, height: 800 };
+  sess.pc = { getStats: async () => new Map() };
+  await sess._pollStats();
+  assert.equal(reportedStats.renderWidth, 2000);
+  assert.equal(reportedStats.renderHeight, 1125);
+
+  currentFit = 'fill';
+  await sess._pollStats();
+  assert.equal(reportedStats.renderWidth, 2000);
+  assert.equal(reportedStats.renderHeight, 800);
+
+  // 3. StreamInputHandler uses injected fitMode and never calls window.getComputedStyle
+  const prevWin = globalThis.window;
+  let computedStyleCalls = 0;
+  globalThis.window = {
+    getComputedStyle() {
+      computedStyleCalls += 1;
+      return { objectFit: 'contain' };
+    },
+  };
+  try {
+    const sent = [];
+    const handler = new StreamInputHandler({
+      targetEl: {},
+      videoEl: {
+        videoWidth: 1920,
+        videoHeight: 1080,
+        style: {},
+        getBoundingClientRect: () => ({ left: 0, top: 0, width: 2000, height: 800 }),
+      },
+      session: { sendMotionBinary: (b) => sent.push(b), sendControlBinary: () => {} },
+      options: { fitMode: 'fill' },
+    });
+    const pt = handler._clientToNormalized(1000, 400);
+    assert.deepEqual(pt, { normX: 0.5, normY: 0.5 });
+    handler.updateOptions({ fitMode: 'cover' });
+    const ptCover = handler._clientToNormalized(1000, 400);
+    assert.deepEqual(ptCover, { normX: 0.5, normY: 0.5 });
+    assert.equal(computedStyleCalls, 0, 'StreamInputHandler must never call window.getComputedStyle on pointer moves');
+  } finally {
+    if (prevWin === undefined) delete globalThis.window;
+    else globalThis.window = prevWin;
+  }
 });

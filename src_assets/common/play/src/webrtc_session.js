@@ -7,6 +7,11 @@
  *   POST /api/webrtc/stop   -> { sessionId }
  */
 
+import { getCsrfHeaders, postJson, setCsrfHeadersProvider } from './play_http.js';
+import { computeVideoContentRect } from './webgl_renderer.js';
+
+export { getCsrfHeaders, setCsrfHeadersProvider };
+
 const ICE_GATHER_TIMEOUT_MS = 800;
 const ICE_GATHER_TIMEOUT_EXTERNAL_MS = 2500;
 const ICE_GATHER_HOST_SETTLE_MS = 60;
@@ -18,27 +23,12 @@ const STATS_INTERVAL_ACTIVE_MS = 1000;
 const STATS_INTERVAL_IDLE_MS = 5000;
 const STATS_TELEMETRY_IDLE_MS = 5000;
 const STATS_TELEMETRY_JITTER_TOLERANCE_MS = 250;
-const JITTER_CLEAN_HOLD_MS = 3000;
-const ULTRA_JITTER_LOSS_THRESHOLD_PCT = 0.5;
-const ULTRA_JITTER_MIN_ELEVATED_MS = 4;
-const DECODER_WATCHDOG_INTERVAL_MS = 700;
-const DECODER_WATCHDOG_MIN_WINDOW_MS = 600;
-const DECODER_WATCHDOG_MAX_WINDOW_MS = 2500;
-const DECODER_WATCHDOG_MIN_PACKETS = 30;
-const DECODER_WATCHDOG_IDR_COOLDOWN_MS = 2000;
-const DECODER_WATCHDOG_RVFC_RECENT_MS = 600;
-const DECODER_WATCHDOG_RVFC_STALL_STREAK_FOR_IDR = 2;
+const BALANCED_JITTER_TARGET_MS = 20;
+const STALL_MIN_PACKETS = 30;
+const STALL_IDR_COOLDOWN_MS = 2000;
 
-export function resolveStatsPollingIntervalMs({
-  uiVisible = true,
-  abrActive = false,
-  jitterMode = 'ultra',
-  jitterElevated = false,
-} = {}) {
-  if (uiVisible || abrActive || jitterMode === 'balanced' || jitterElevated) {
-    return STATS_INTERVAL_ACTIVE_MS;
-  }
-  return STATS_INTERVAL_IDLE_MS;
+export function resolveStatsPollingIntervalMs({ uiVisible = true, abrActive = false } = {}) {
+  return uiVisible || abrActive ? STATS_INTERVAL_ACTIVE_MS : STATS_INTERVAL_IDLE_MS;
 }
 const MOTION_BUFFER_HIGH_WATER = 65536;
 const CONTROL_BUFFER_HIGH_WATER = 1024 * 1024;
@@ -49,61 +39,16 @@ export const CLIPBOARD_FILE_OFFER_MIME = 'application/vnd.sunshine.file-offer+js
 const CLIPBOARD_OFFER_ID_RE = /^[0-9a-f]{64}$/;
 const CLIPBOARD_BLOB_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 
-export function resolveJitterBufferTarget({
-  jitterMode = 'ultra',
-  lossPct = 0,
-  rttMs = 0,
-  jitterMs = 0,
-  baselineRttMs = null,
-  now = 0,
-  cleanSinceMs = null,
-} = {}) {
-  let nextBaselineRttMs = baselineRttMs;
-  if (Number.isFinite(rttMs) && rttMs > 0) {
-    if (nextBaselineRttMs === null || !Number.isFinite(nextBaselineRttMs)) {
-      nextBaselineRttMs = rttMs;
-    } else if (rttMs < nextBaselineRttMs) {
-      nextBaselineRttMs = nextBaselineRttMs * 0.75 + rttMs * 0.25;
-    } else {
-      nextBaselineRttMs = nextBaselineRttMs * 0.95 + rttMs * 0.05;
-    }
-  }
-  const rttSpikeMs =
-    nextBaselineRttMs !== null && Number.isFinite(rttMs) && rttMs > nextBaselineRttMs
-      ? rttMs - nextBaselineRttMs
-      : 0;
+export function normalizeJitterMode(mode) {
+  if (mode === 'balanced' || mode === 'smooth') return mode;
+  return 'ultra';
+}
 
-  let targetMs = null;
-  let nextCleanSinceMs = cleanSinceMs;
-
-  if (jitterMode === 'balanced') {
-    if (lossPct > 0) {
-      nextCleanSinceMs = null;
-      targetMs = Math.round(clamp(1.5 * rttMs + 15, 25, 60));
-    } else if (rttSpikeMs >= 15 || jitterMs >= 6) {
-      nextCleanSinceMs = null;
-      targetMs = Math.round(clamp(20 + rttSpikeMs * 0.6 + jitterMs * 2, 25, 60));
-    } else {
-      if (nextCleanSinceMs === null) {
-        nextCleanSinceMs = now;
-      }
-      if (now - nextCleanSinceMs >= JITTER_CLEAN_HOLD_MS) {
-        targetMs = 20;
-      }
-    }
-  } else if (lossPct >= ULTRA_JITTER_LOSS_THRESHOLD_PCT) {
-    nextCleanSinceMs = null;
-    targetMs = Math.round(clamp(1.5 * rttMs, ULTRA_JITTER_MIN_ELEVATED_MS, 40));
-  } else {
-    if (nextCleanSinceMs === null) {
-      nextCleanSinceMs = now;
-    }
-    if (now - nextCleanSinceMs >= JITTER_CLEAN_HOLD_MS) {
-      targetMs = 0;
-    }
-  }
-
-  return { targetMs, nextCleanSinceMs, nextBaselineRttMs };
+export function jitterTargetForMode(mode) {
+  const normalized = normalizeJitterMode(mode);
+  if (normalized === 'smooth') return 'auto';
+  if (normalized === 'balanced') return BALANCED_JITTER_TARGET_MS;
+  return 0;
 }
 
 export function parseClipboardFileOffer(raw) {
@@ -171,72 +116,9 @@ export function buildClipboardFileDownloadUrl(offerId, index, legacy = false) {
   }
   return `/api/webrtc/clipboard/file-transfer/${safeId}/${encodeURIComponent(String(index))}`;
 }
-const CSRF_HEADER = 'X-CSRF-Token';
 export const CLIENT_ID_STORAGE_KEY = 'lumen.play.clientId.v1';
 const CLIENT_ID_RE = /^[A-Za-z0-9_-]{8,64}$/;
 let memoryFallbackClientId = '';
-let csrfHeadersProvider = null;
-
-export function setCsrfHeadersProvider(provider) {
-  csrfHeadersProvider = typeof provider === 'function' ? provider : null;
-}
-
-function readCookieValue(cookieHeader, name) {
-  if (!cookieHeader || !name) return '';
-  const pairs = String(cookieHeader).split(';');
-  for (const rawPair of pairs) {
-    const idx = rawPair.indexOf('=');
-    if (idx <= 0) continue;
-    const key = rawPair.slice(0, idx).trim();
-    if (key === name) {
-      return decodeURIComponent(rawPair.slice(idx + 1).trim());
-    }
-  }
-  return '';
-}
-
-function readFallbackCsrfHeaders() {
-  const cookieHeader = globalThis.document?.cookie;
-  if (!cookieHeader) return {};
-  const locationPort = globalThis.window?.location?.port;
-  const candidates = [];
-  if (locationPort) {
-    const p = Number(locationPort);
-    if (Number.isInteger(p) && p > 1) {
-      candidates.push(`__Host-sunshine_csrf_${p - 1}`);
-      candidates.push(`__Host-sunshine_csrf_${p}`);
-    }
-  }
-  candidates.push('__Host-sunshine_csrf');
-  for (const name of candidates) {
-    const value = readCookieValue(cookieHeader, name);
-    if (value) return { [CSRF_HEADER]: value };
-  }
-  for (const rawPair of String(cookieHeader).split(';')) {
-    const idx = rawPair.indexOf('=');
-    if (idx <= 0) continue;
-    const key = rawPair.slice(0, idx).trim();
-    if (key === '__Host-sunshine_csrf' || key.startsWith('__Host-sunshine_csrf_')) {
-      const value = decodeURIComponent(rawPair.slice(idx + 1).trim());
-      if (value) return { [CSRF_HEADER]: value };
-    }
-  }
-  return {};
-}
-
-export function getCsrfHeaders() {
-  if (csrfHeadersProvider) {
-    try {
-      const provided = csrfHeadersProvider();
-      if (provided && typeof provided === 'object') {
-        return { ...provided };
-      }
-    } catch (_) {
-      // Fall back to cookie extraction
-    }
-  }
-  return readFallbackCsrfHeaders();
-}
 
 function generateClientUuid() {
   if (typeof globalThis.crypto?.randomUUID === 'function') {
@@ -296,6 +178,14 @@ export function normalizeServerCapabilities(cfg = {}) {
   const isMac = platform === 'macos' || platform === 'darwin' || platform === '';
   const caps = cfg && typeof cfg.capabilities === 'object' && cfg.capabilities !== null ? cfg.capabilities : null;
   const pick = (key, fallback) => (caps && typeof caps[key] === 'boolean' ? caps[key] : fallback);
+  const pickCodecMap = (key) => {
+    const raw = caps && typeof caps[key] === 'object' && caps[key] !== null ? caps[key] : null;
+    return {
+      h264: Boolean(raw?.h264),
+      hevc: Boolean(raw?.hevc),
+      av1: Boolean(raw?.av1),
+    };
+  };
   return {
     hidpiScale: pick('hidpiScale', isMac || isWin),
     localCursor: pick('localCursor', isMac && !isWin),
@@ -304,6 +194,11 @@ export function normalizeServerCapabilities(cfg = {}) {
     mic: pick('mic', Boolean(cfg?.micEnabled)),
     clipboard: pick('clipboard', Boolean(cfg?.clipboardEnabled)),
     fileTransfer: pick('fileTransfer', true),
+    displayP3: pick('displayP3', isMac && !isWin),
+    hdr: pick('hdr', false),
+    tenBit: pickCodecMap('tenBit'),
+    yuv444: pickCodecMap('yuv444'),
+    tenBitYuv444: pickCodecMap('tenBitYuv444'),
   };
 }
 
@@ -332,6 +227,11 @@ export function buildOfferPayload(options = {}, sdp = '', { micActive = false, e
     audioVbr: options.audioVbr !== false,
     audioSilenceSuppression: options.audioSilenceSuppression !== false,
     fullRange: Boolean(options.fullRange),
+    bitDepth: Number(options.bitDepth) === 10 ? 10 : 8,
+    chromaSubsampling: options.chromaSubsampling === '444' ? '444' : '420',
+    colorSpace: ['p3', 'bt2020'].includes(options.colorSpace) ? options.colorSpace : 'bt709',
+    hdrMode: ['pq', 'hlg'].includes(options.hdrMode) ? options.hdrMode : 'sdr',
+    jitterMode: normalizeJitterMode(options.jitterMode),
     enableAbr: Boolean(options.enableAbr),
     enableAdaptiveResolution: Boolean(options.enableAdaptiveResolution),
     forceRelay: Boolean(effectiveForceRelay),
@@ -344,10 +244,6 @@ const utf8Encoder = typeof TextEncoder !== 'undefined' ? new TextEncoder() : nul
 function utf8ByteLength(str) {
   if (utf8Encoder) return utf8Encoder.encode(str).byteLength;
   return str.length * 2;
-}
-
-function clamp(v, min, max) {
-  return Math.max(min, Math.min(max, v));
 }
 
 function round1(v) {
@@ -406,208 +302,6 @@ export function preferVideoCodec(transceiver, requestedCodec) {
   } catch (err) {
     console.warn('[play] Failed to set video codec preferences:', err);
   }
-}
-
-function isFiniteNumber(value) {
-  return typeof value === 'number' && Number.isFinite(value);
-}
-
-function createInitialDecoderWatchdogState(lastWatchdogIdrMs = null) {
-  return {
-    windowStartMs: null,
-    prevPacketsReceived: null,
-    prevFramesDecoded: null,
-    rvfcStallStreak: 0,
-    lastWatchdogIdrMs,
-  };
-}
-
-function findVideoInboundStat(report) {
-  let videoInbound = null;
-  if (!report || typeof report.forEach !== 'function') {
-    return null;
-  }
-  report.forEach((stat) => {
-    if (
-      stat &&
-      stat.type === 'inbound-rtp' &&
-      (stat.kind === 'video' || (!stat.kind && stat.mediaType === 'video'))
-    ) {
-      videoInbound = stat;
-    }
-  });
-  return videoInbound;
-}
-
-/**
- * Pure state-machine evaluator for the runtime "packets arriving / decoder silent hang"
- * watchdog. Checks strict preconditions, enforces a 600..2500ms measurement window,
- * avoids false triggers on static desktops (<30 packets), and rate-limits IDR requests.
- */
-export function evaluateRuntimeDecoderStall(state = {}, sample = {}) {
-  const prev = state && typeof state === 'object' ? state : {};
-  const lastWatchdogIdrMs = isFiniteNumber(prev.lastWatchdogIdrMs) ? prev.lastWatchdogIdrMs : null;
-
-  const now = sample?.now;
-  const firstFrameReady = Boolean(sample?.firstFrameReady);
-  const visible = sample?.visible === undefined ? true : Boolean(sample.visible);
-  const paused = Boolean(sample?.paused);
-  const healthy = Boolean(sample?.healthy);
-
-  if (!isFiniteNumber(now) || !firstFrameReady || !visible || paused || !healthy) {
-    return {
-      triggerIdr: false,
-      reason: 'precondition_failed',
-      nextState: createInitialDecoderWatchdogState(lastWatchdogIdrMs),
-    };
-  }
-
-  const rawPackets = sample?.packetsReceived;
-  const rawFrames = sample?.framesDecoded;
-  const packetsReceived = rawPackets == null ? NaN : Number(rawPackets);
-  const framesDecoded = rawFrames == null ? NaN : Number(rawFrames);
-  if (
-    !Number.isFinite(packetsReceived) ||
-    !Number.isFinite(framesDecoded) ||
-    packetsReceived < 0 ||
-    framesDecoded < 0
-  ) {
-    return {
-      triggerIdr: false,
-      reason: 'missing_stats',
-      nextState: createInitialDecoderWatchdogState(lastWatchdogIdrMs),
-    };
-  }
-
-  const hasBaseline =
-    isFiniteNumber(prev.windowStartMs) &&
-    isFiniteNumber(prev.prevPacketsReceived) &&
-    isFiniteNumber(prev.prevFramesDecoded);
-
-  if (!hasBaseline) {
-    return {
-      triggerIdr: false,
-      reason: 'baseline_anchored',
-      nextState: {
-        windowStartMs: now,
-        prevPacketsReceived: packetsReceived,
-        prevFramesDecoded: framesDecoded,
-        rvfcStallStreak: 0,
-        lastWatchdogIdrMs,
-      },
-    };
-  }
-
-  const elapsedMs = now - prev.windowStartMs;
-  const dPackets = packetsReceived - prev.prevPacketsReceived;
-  const dFrames = framesDecoded - prev.prevFramesDecoded;
-
-  if (elapsedMs < 0 || elapsedMs > DECODER_WATCHDOG_MAX_WINDOW_MS || dPackets < 0 || dFrames < 0) {
-    return {
-      triggerIdr: false,
-      reason: 'baseline_reanchored',
-      nextState: {
-        windowStartMs: now,
-        prevPacketsReceived: packetsReceived,
-        prevFramesDecoded: framesDecoded,
-        rvfcStallStreak: 0,
-        lastWatchdogIdrMs,
-      },
-    };
-  }
-
-  if (elapsedMs < DECODER_WATCHDOG_MIN_WINDOW_MS) {
-    return {
-      triggerIdr: false,
-      reason: 'window_too_short',
-      nextState: {
-        windowStartMs: prev.windowStartMs,
-        prevPacketsReceived: prev.prevPacketsReceived,
-        prevFramesDecoded: prev.prevFramesDecoded,
-        rvfcStallStreak: Number.isInteger(prev.rvfcStallStreak) ? prev.rvfcStallStreak : 0,
-        lastWatchdogIdrMs,
-      },
-    };
-  }
-
-  const hasRvfc = Boolean(sample?.hasRvfc);
-  const lastRvfcMs = isFiniteNumber(sample?.lastRvfcMs) ? sample.lastRvfcMs : null;
-  const rvfcStalled = hasRvfc && (lastRvfcMs === null || lastRvfcMs <= prev.windowStartMs);
-  const advancedBaseline = {
-    windowStartMs: now,
-    prevPacketsReceived: packetsReceived,
-    prevFramesDecoded: framesDecoded,
-    rvfcStallStreak: 0,
-    lastWatchdogIdrMs,
-  };
-
-  if (dPackets < DECODER_WATCHDOG_MIN_PACKETS) {
-    return {
-      triggerIdr: false,
-      reason: 'low_packet_rate',
-      dPackets,
-      dFrames,
-      elapsedMs,
-      rvfcStalled,
-      nextState: advancedBaseline,
-    };
-  }
-
-  if (dFrames !== 0 && !rvfcStalled) {
-    return {
-      triggerIdr: false,
-      reason: 'healthy',
-      dPackets,
-      dFrames,
-      elapsedMs,
-      rvfcStalled,
-      nextState: advancedBaseline,
-    };
-  }
-
-  if (dFrames !== 0 && rvfcStalled) {
-    const prevStreak = Number.isInteger(prev.rvfcStallStreak) && prev.rvfcStallStreak > 0 ? prev.rvfcStallStreak : 0;
-    const nextStreak = prevStreak + 1;
-    if (nextStreak < DECODER_WATCHDOG_RVFC_STALL_STREAK_FOR_IDR) {
-      return {
-        triggerIdr: false,
-        reason: 'rvfc_stall_pending',
-        dPackets,
-        dFrames,
-        elapsedMs,
-        rvfcStalled,
-        nextState: {
-          ...advancedBaseline,
-          rvfcStallStreak: nextStreak,
-        },
-      };
-    }
-  }
-
-  if (lastWatchdogIdrMs !== null && now - lastWatchdogIdrMs < DECODER_WATCHDOG_IDR_COOLDOWN_MS) {
-    return {
-      triggerIdr: false,
-      reason: 'cooldown',
-      dPackets,
-      dFrames,
-      elapsedMs,
-      rvfcStalled,
-      nextState: advancedBaseline,
-    };
-  }
-
-  return {
-    triggerIdr: true,
-    reason: dFrames === 0 ? 'frames_stalled' : 'rvfc_stalled',
-    dPackets,
-    dFrames,
-    elapsedMs,
-    rvfcStalled,
-    nextState: {
-      ...advancedBaseline,
-      lastWatchdogIdrMs: now,
-    },
-  };
 }
 
 function classifyIceCandidate(candidate) {
@@ -729,47 +423,73 @@ export function normalizeHostDisplays(rawDisplays, activeIndexRaw = -1) {
   return { displays, activeIndex };
 }
 
-export async function fetchWebRtcConfig() {
-  const res = await fetch('/api/webrtc/config', {
-    method: 'GET',
-    credentials: 'same-origin',
-    headers: { Accept: 'application/json' },
-  });
-  if (!res.ok) {
-    throw new Error(`Config request failed (${res.status})`);
+const CONFIG_TIMEOUT_MS = 10000;
+const OFFER_TIMEOUT_MS = 30000;
+const STOP_TIMEOUT_MS = 5000;
+
+function createRequestTimeoutSignal(timeoutMs, externalSignal = null) {
+  const controller = new AbortController();
+  const onExternalAbort = () => controller.abort(externalSignal.reason);
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      onExternalAbort();
+      return { signal: controller.signal, cleanup() {} };
+    }
+    externalSignal.addEventListener('abort', onExternalAbort, { once: true });
   }
-  return res.json();
+  const timer = setTimeout(() => {
+    const err = new Error(`Request timed out after ${timeoutMs}ms`);
+    err.name = 'TimeoutError';
+    controller.abort(err);
+  }, timeoutMs);
+  return {
+    signal: controller.signal,
+    cleanup() {
+      clearTimeout(timer);
+      externalSignal?.removeEventListener('abort', onExternalAbort);
+    },
+  };
+}
+
+export async function fetchWebRtcConfig(signal) {
+  const req = createRequestTimeoutSignal(CONFIG_TIMEOUT_MS, signal);
+  try {
+    const res = await fetch('/api/webrtc/config', {
+      signal: req.signal,
+      method: 'GET',
+      credentials: 'same-origin',
+      headers: { Accept: 'application/json' },
+    });
+    if (!res.ok) {
+      throw new Error(`Config request failed (${res.status})`);
+    }
+    return res.json();
+  } finally {
+    req.cleanup();
+  }
 }
 
 export async function disconnectAllHostSessions() {
-  const headers = {
-    'Content-Type': 'application/json',
-    Accept: 'application/json',
-    ...getCsrfHeaders(),
-  };
-  let res = await fetch('/api/webrtc/disconnect-all', {
-    method: 'POST',
-    credentials: 'same-origin',
-    headers,
-    body: '{}',
-  });
-  if (res.status === 404) {
-    res = await fetch('/api/apps/close', {
-      method: 'POST',
-      credentials: 'same-origin',
-      headers,
-      body: '{}',
-    });
+  const headers = { Accept: 'application/json' };
+  const req = createRequestTimeoutSignal(CONFIG_TIMEOUT_MS);
+  try {
+    let res = await postJson('/api/webrtc/disconnect-all', {}, { headers, signal: req.signal });
+    if (res.status === 404) {
+      res = await postJson('/api/apps/close', {}, { headers, signal: req.signal });
+    }
+    if (!res.ok) {
+      throw new Error(`Disconnect all failed (${res.status})`);
+    }
+    return res.json().catch(() => ({ status: true }));
+  } finally {
+    req.cleanup();
   }
-  if (!res.ok) {
-    throw new Error(`Disconnect all failed (${res.status})`);
-  }
-  return res.json().catch(() => ({ status: true }));
 }
 
 export class WebRtcStreamSession {
   constructor(callbacks = {}) {
     this.callbacks = callbacks;
+    this.lifetime = new AbortController();
     this.pc = null;
     this.controlChannel = null;
     this.motionChannel = null;
@@ -781,37 +501,28 @@ export class WebRtcStreamSession {
     this.sessionId = null;
     this.negotiated = null;
     this.clipboardBlobSupported = false;
+    this.clipboardAck = false;
+    this._clipboardSequence = 0;
+    this._clipboardPending = new Map();
     this.statsTimer = null;
     this.statsInFlight = false;
     this.statsIntervalMs = STATS_INTERVAL_ACTIVE_MS;
     this.statsUiVisible = true;
     this.statsAbrActive = false;
     this.jitterMode = 'ultra';
+    this._lastSyncedHostJitterMode = 'ultra';
     this._sentInitialStats = false;
     this._lastTelemetrySentMs = 0;
     this._videoResizeObserver = null;
     this._cachedVideoRect = { width: 0, height: 0 };
     this.prevVideoStats = null;
-    this.cleanSinceMs = null;
     this.lastAppliedJitterTargetMs = null;
-    this.lastAppliedAudioJitterTargetMs = null;
     this.closed = false;
+    this._fatalReported = false;
     this._videoPlaybackHandler = null;
     this._firstFrameReady = false;
     this._cancelFirstFrame = null;
-    this._lastRvfcMs = null;
-    this._rvfcFiredSincePoll = false;
-    this._lastWatchdogTotalVideoFrames = null;
-    this._rvfcId = null;
-    this._rvfcVideoEl = null;
-    this._rvfcCallback = null;
-    this._watchdogTimer = null;
-    this._watchdogInFlight = false;
-    this._watchdogToken = 0;
-    this._watchdogState = createInitialDecoderWatchdogState();
-    this._visibilityChangeHandler = null;
-    this._videoPauseHandler = null;
-    this._watchdogVideoEl = null;
+    this._lastStallIdrMs = null;
   }
 
   _detachVideoPlaybackListeners() {
@@ -867,7 +578,7 @@ export class WebRtcStreamSession {
     } catch (err) {
       if (this.closed || this.videoEl !== videoEl) return false;
       const errName = err?.name || '';
-      if (!videoEl.muted && (errName === 'NotAllowedError' || errName === 'AbortError' || errName === '')) {
+      if (!videoEl.muted && errName === 'NotAllowedError') {
         try {
           this.setAudioMuted(true);
           const retry = videoEl.play();
@@ -888,52 +599,50 @@ export class WebRtcStreamSession {
 
   async _notifyServerStop(sessionId, { beacon = false } = {}) {
     if (!sessionId) return;
-    const body = JSON.stringify({ sessionId });
-    const headers = { 'Content-Type': 'application/json', ...getCsrfHeaders() };
     if (beacon) {
       try {
         // navigator.sendBeacon cannot attach CSRF headers (e.g. Foundation Sunshine X-CSRF-Token);
         // fetch(..., { keepalive: true }) preserves page-unload delivery with CSRF headers intact.
-        fetch('/api/webrtc/stop', {
-          method: 'POST',
-          credentials: 'same-origin',
-          headers,
-          body,
-          keepalive: true,
-        }).catch(() => {});
+        postJson('/api/webrtc/stop', { sessionId }, { keepalive: true }).catch(() => {});
       } catch (_) {}
       return;
     }
+    const req = createRequestTimeoutSignal(STOP_TIMEOUT_MS);
     try {
-      await fetch('/api/webrtc/stop', {
-        method: 'POST',
-        credentials: 'same-origin',
-        headers,
-        body,
-      });
+      await postJson('/api/webrtc/stop', { sessionId }, { signal: req.signal });
     } catch (_) {
       // Best-effort teardown notification
+    } finally {
+      req.cleanup();
     }
   }
 
+  _reportFatalDisconnect(reason, pc = this.pc) {
+    if (this.closed || this.pc !== pc || this._fatalReported) return false;
+    this._fatalReported = true;
+    this.callbacks.onError?.(reason);
+    return true;
+  }
+
   async connect(options, videoEl) {
-    this._stopDecoderWatchdog();
+    if (this.closed) this.lifetime = new AbortController();
     this._cancelFirstFrame?.();
     this._cancelFirstFrame = null;
     this._firstFrameReady = false;
+    this._lastStallIdrMs = null;
     this.closed = false;
+    this._fatalReported = false;
     this.clipboardBlobSupported = Boolean(options?.clipboardBlob);
+    this.clipboardAck = Boolean(options.clipboardAck);
     this.videoEl = videoEl;
     this.remoteAudioTrack = null;
     this.audioMuted = Boolean(options?.muteAudio);
     this.prevVideoStats = null;
-    this.cleanSinceMs = null;
-    this.baselineRttMs = null;
     this.lastAppliedJitterTargetMs = null;
-    this.lastAppliedAudioJitterTargetMs = null;
     this._sentInitialStats = false;
     this._lastTelemetrySentMs = 0;
-    this.jitterMode = options.jitterMode === 'balanced' ? 'balanced' : 'ultra';
+    this.jitterMode = normalizeJitterMode(options.jitterMode);
+    this._lastSyncedHostJitterMode = this.jitterMode;
     this.statsAbrActive = Boolean(options?.enableAbr || options?.enableAdaptiveResolution);
 
     const iceServers = Array.isArray(options.iceServers) ? options.iceServers : [];
@@ -981,15 +690,11 @@ export class WebRtcStreamSession {
     pc.ontrack = (event) => {
       if (!this.remoteStream) return;
       const track = event.track;
-      const initTarget = this.jitterMode === 'balanced' ? 20 : 0;
       if (track?.kind === 'video' && event.receiver) {
-        this._applyVideoJitterBufferTarget(event.receiver, initTarget);
+        this._applyVideoJitterBufferTarget(event.receiver, jitterTargetForMode(this.jitterMode));
       }
       if (track?.kind === 'audio') {
         this.remoteAudioTrack = track;
-        if (event.receiver) {
-          this._applyAudioJitterBufferTarget(event.receiver, initTarget);
-        }
         if (typeof track.enabled === 'boolean') {
           try {
             track.enabled = !this.audioMuted;
@@ -1007,17 +712,19 @@ export class WebRtcStreamSession {
     };
 
     pc.onconnectionstatechange = () => {
+      if (this.closed || this.pc !== pc) return;
       const state = pc.connectionState;
       this.callbacks.onStateChange?.(state);
       if (state === 'failed' || state === 'closed') {
-        this.callbacks.onError?.(`WebRTC connection ${state}`);
+        this._fatalReported = true;
       }
     };
 
     pc.oniceconnectionstatechange = () => {
+      if (this.closed || this.pc !== pc) return;
       const iceState = pc.iceConnectionState;
       if (iceState === 'failed' || iceState === 'closed') {
-        this.callbacks.onError?.(`WebRTC ICE connection ${iceState}`);
+        this._reportFatalDisconnect(`WebRTC ICE connection ${iceState}`, pc);
       }
     };
 
@@ -1073,6 +780,7 @@ export class WebRtcStreamSession {
     controlChannel.onopen = () => {
       if (this.closed || this.controlChannel !== controlChannel) return;
       this._confirmFirstFrame();
+      this._syncHostJitterMode();
       this.callbacks.onChannelReady?.('control');
     };
     controlChannel.onmessage = (event) => {
@@ -1084,7 +792,8 @@ export class WebRtcStreamSession {
       console.warn('[play] Control DataChannel error:', event);
     };
     controlChannel.onclose = () => {
-      if (this.closed || this.controlChannel !== controlChannel) return;
+      if (this.closed || this.controlChannel !== controlChannel || this._fatalReported) return;
+      this._fatalReported = true;
       console.warn('[play] Control DataChannel closed unexpectedly');
       this.callbacks.onChannelClose?.('control');
     };
@@ -1139,27 +848,16 @@ export class WebRtcStreamSession {
       clientId: options.clientId,
     });
 
-    const res = await fetch('/api/webrtc/offer', {
-      method: 'POST',
-      credentials: 'same-origin',
-      headers: {
-        'Content-Type': 'application/json',
-        Accept: 'application/json',
-        ...getCsrfHeaders(),
-      },
-      body: JSON.stringify(payload),
-    });
-
-    if (this.closed || this.pc !== pc) {
-      if (res.ok) {
-        try {
-          const orphan = await res.json();
-          if (orphan?.sessionId) {
-            await this._notifyServerStop(orphan.sessionId);
-          }
-        } catch (_) {}
-      }
-      return null;
+    // Keep reading a late answer after cancellation so we can stop its host session.
+    const offerReq = createRequestTimeoutSignal(OFFER_TIMEOUT_MS);
+    let res;
+    try {
+      res = await postJson('/api/webrtc/offer', payload, {
+        signal: offerReq.signal,
+        headers: { Accept: 'application/json' },
+      });
+    } finally {
+      offerReq.cleanup();
     }
 
     if (!res.ok) {
@@ -1220,7 +918,9 @@ export class WebRtcStreamSession {
     }
     if (!msg || typeof msg.type !== 'string') return;
 
-    if (msg.type === 'clipboard_text' && typeof msg.text === 'string') {
+    if (msg.type === 'clipboard_ack') {
+      this._clipboardPending.get(msg.requestId)?.(msg.ok === true);
+    } else if (msg.type === 'clipboard_text' && typeof msg.text === 'string') {
       this.callbacks.onClipboardText?.(msg.text, Number(msg.token) || 0);
     } else if (msg.type === 'clipboard_png' && typeof msg.base64 === 'string') {
       this.callbacks.onClipboardPng?.(msg.base64, Number(msg.token) || 0);
@@ -1244,6 +944,8 @@ export class WebRtcStreamSession {
         this.negotiated = next;
       }
       this.callbacks.onResized?.(msg);
+    } else if (msg.type === 'fps_cap') {
+      this.callbacks.onFpsCapChanged?.(msg);
     } else if (msg.type === 'bitrate') {
       if (msg.bitrateKbps > 0 && this.negotiated) {
         this.negotiated = { ...this.negotiated, bitrateKbps: msg.bitrateKbps };
@@ -1451,6 +1153,7 @@ export class WebRtcStreamSession {
         method: 'GET',
         credentials: 'same-origin',
         cache: 'no-store',
+        signal: this.lifetime.signal,
       });
       if (!res.ok || this.closed) return;
       if (isText) {
@@ -1492,6 +1195,7 @@ export class WebRtcStreamSession {
 
   async _uploadClipboardBlob(body, mime) {
     const res = await fetch('/api/webrtc/clipboard/blob', {
+      signal: this.lifetime.signal,
       method: 'POST',
       credentials: 'same-origin',
       headers: {
@@ -1513,18 +1217,33 @@ export class WebRtcStreamSession {
     return { id, size };
   }
 
+  _sendClipboard(message) {
+    if (!this.clipboardAck) return this.sendControlJson(message);
+    const requestId = ++this._clipboardSequence;
+    return new Promise((resolve) => {
+      const finish = (ok) => {
+        clearTimeout(timer);
+        this._clipboardPending.delete(requestId);
+        resolve(ok);
+      };
+      const timer = setTimeout(() => finish(false), 5000);
+      this._clipboardPending.set(requestId, finish);
+      if (!this.sendControlJson({ ...message, requestId })) finish(false);
+    });
+  }
+
   sendClipboardText(text) {
     if (typeof text !== 'string') return false;
     const byteLen = utf8ByteLength(text);
     if (byteLen <= CLIPBOARD_INLINE_THRESHOLD_BYTES || !this.clipboardBlobSupported) {
-      return this.sendControlJson({ type: 'clipboard_text', text });
+      return this._sendClipboard({ type: 'clipboard_text', text });
     }
     if (byteLen > CLIPBOARD_MAX_BLOB_BYTES) return false;
     const body = utf8Encoder ? utf8Encoder.encode(text) : text;
     return this._uploadClipboardBlob(body, 'text/plain;charset=utf-8')
       .then(({ id, size }) => {
         if (this.closed) return false;
-        return this.sendControlJson({
+        return this._sendClipboard({
           type: 'clipboard_ref',
           id,
           mime: 'text/plain;charset=utf-8',
@@ -1545,7 +1264,7 @@ export class WebRtcStreamSession {
       return this._uploadClipboardBlob(blob, 'image/png')
         .then(({ id, size }) => {
           if (this.closed) return false;
-          return this.sendControlJson({
+          return this._sendClipboard({
             type: 'clipboard_ref',
             id,
             mime: 'image/png',
@@ -1564,7 +1283,7 @@ export class WebRtcStreamSession {
         const s = String(reader.result || '');
         const idx = s.indexOf(',');
         const base64 = idx >= 0 ? s.slice(idx + 1) : s;
-        resolve(base64 ? this.sendControlJson({ type: 'clipboard_png', base64 }) : false);
+        resolve(base64 ? this._sendClipboard({ type: 'clipboard_png', base64 }) : false);
       };
       reader.onerror = () => resolve(false);
       reader.readAsDataURL(blob);
@@ -1575,7 +1294,7 @@ export class WebRtcStreamSession {
     if (typeof base64 !== 'string' || base64.length === 0) return false;
     const approxBytes = Math.floor((base64.length * 3) / 4);
     if (approxBytes <= CLIPBOARD_INLINE_THRESHOLD_BYTES || !this.clipboardBlobSupported) {
-      return this.sendControlJson({ type: 'clipboard_png', base64 });
+      return this._sendClipboard({ type: 'clipboard_png', base64 });
     }
     if (approxBytes > CLIPBOARD_MAX_BLOB_BYTES || typeof atob !== 'function') return false;
     try {
@@ -1587,7 +1306,7 @@ export class WebRtcStreamSession {
       return this._uploadClipboardBlob(bytes, 'image/png')
         .then(({ id, size }) => {
           if (this.closed) return false;
-          return this.sendControlJson({
+          return this._sendClipboard({
             type: 'clipboard_ref',
             id,
             mime: 'image/png',
@@ -1627,21 +1346,21 @@ export class WebRtcStreamSession {
     return 'healthy';
   }
 
-  setJitterMode(mode) {
-    const normalized = mode === 'balanced' ? 'balanced' : 'ultra';
-    this.setStatsPollingMode({ jitterMode: normalized });
-  }
-
-  _isUltraJitterElevated() {
-    return this.jitterMode === 'ultra' && (this.lastAppliedJitterTargetMs ?? 0) > 0;
+  _syncHostJitterMode() {
+    if (this.closed || this._lastSyncedHostJitterMode === this.jitterMode) {
+      return false;
+    }
+    const sent = this.sendControlJson({ type: 'set_jitter_mode', mode: this.jitterMode });
+    if (sent) {
+      this._lastSyncedHostJitterMode = this.jitterMode;
+    }
+    return sent;
   }
 
   _syncStatsPollingInterval() {
     const nextMs = resolveStatsPollingIntervalMs({
       uiVisible: this.statsUiVisible,
       abrActive: this.statsAbrActive,
-      jitterMode: this.jitterMode,
-      jitterElevated: this._isUltraJitterElevated(),
     });
     if (nextMs !== this.statsIntervalMs) {
       const becameFaster = nextMs < this.statsIntervalMs;
@@ -1662,21 +1381,17 @@ export class WebRtcStreamSession {
     if (typeof abrActive === 'boolean') {
       this.statsAbrActive = abrActive;
     }
-    if (jitterMode === 'ultra' || jitterMode === 'balanced') {
+    if (jitterMode === 'ultra' || jitterMode === 'balanced' || jitterMode === 'smooth') {
       if (this.jitterMode !== jitterMode) {
         this.jitterMode = jitterMode;
-        this.cleanSinceMs = null;
-        const nextTarget = jitterMode === 'balanced' ? 20 : 0;
+        const nextTarget = jitterTargetForMode(jitterMode);
         const receivers = this.pc?.getReceivers?.() || [];
         const videoReceiver = receivers.find((r) => r.track?.kind === 'video');
         if (videoReceiver) {
           this._applyVideoJitterBufferTarget(videoReceiver, nextTarget);
         }
-        const audioReceiver = receivers.find((r) => r.track?.kind === 'audio');
-        if (audioReceiver) {
-          this._applyAudioJitterBufferTarget(audioReceiver, nextTarget);
-        }
       }
+      this._syncHostJitterMode();
     }
     this._syncStatsPollingInterval();
   }
@@ -1692,9 +1407,7 @@ export class WebRtcStreamSession {
       if (this.closed || stream !== this.remoteStream) return;
       this._cancelFirstFrame = null;
       this._firstFrameReady = true;
-      this._lastRvfcMs = hasRvfc ? performance.now() : null;
       this._confirmFirstFrame();
-      this._startDecoderWatchdog();
     };
     if (hasRvfc) {
       const id = video.requestVideoFrameCallback(ready);
@@ -1705,292 +1418,20 @@ export class WebRtcStreamSession {
     }
   }
 
+  get ready() {
+    return this._firstFrameReady && !this.closed && !this._fatalReported && this.controlChannel?.readyState === 'open';
+  }
+
   _confirmFirstFrame() {
-    if (this._firstFrameReady && !this.closed && this.controlChannel?.readyState === 'open') {
-      this.sendControlJson({ type: 'first_frame' });
-    }
+    if (!this.ready) return;
+    this.sendControlJson({ type: 'first_frame' });
+    this.callbacks.onStreamReady?.();
   }
 
-  _resetDecoderWatchdogBaseline() {
-    const lastWatchdogIdrMs = this._watchdogState?.lastWatchdogIdrMs ?? null;
-    this._watchdogState = createInitialDecoderWatchdogState(lastWatchdogIdrMs);
-  }
-
-  _cancelRvfc() {
-    if (this._rvfcId !== null) {
-      const id = this._rvfcId;
-      const video = this._rvfcVideoEl || this.videoEl;
-      this._rvfcId = null;
-      this._rvfcVideoEl = null;
-      try {
-        video?.cancelVideoFrameCallback?.(id);
-      } catch (_) {}
-    }
-  }
-
-  _scheduleRvfc() {
-    const video = this.videoEl;
-    if (
-      this.closed ||
-      !this._firstFrameReady ||
-      !video ||
-      typeof video.requestVideoFrameCallback !== 'function'
-    ) {
-      return;
-    }
-    if (typeof document !== 'undefined' && document.visibilityState !== 'visible') {
-      return;
-    }
-    if (this._rvfcId !== null || !this._rvfcCallback) {
-      return;
-    }
-    this._rvfcVideoEl = video;
-    this._rvfcId = video.requestVideoFrameCallback(this._rvfcCallback);
-  }
-
-  _readTotalVideoFrames(videoEl) {
-    if (!videoEl || typeof videoEl.getVideoPlaybackQuality !== 'function') {
-      return null;
-    }
-    try {
-      const q = videoEl.getVideoPlaybackQuality();
-      const total = q?.totalVideoFrames;
-      return typeof total === 'number' && Number.isFinite(total) && total >= 0 ? total : null;
-    } catch (_) {
-      return null;
-    }
-  }
-
-  _startDecoderWatchdog() {
-    if (this.closed || !this._firstFrameReady) return;
-    const preservedRvfcMs = this._lastRvfcMs;
-    this._stopDecoderWatchdog();
-    this._lastRvfcMs = preservedRvfcMs;
-
-    const token = this._watchdogToken;
-    const video = this.videoEl;
-    const stream = this.remoteStream;
-    this._lastWatchdogTotalVideoFrames = this._readTotalVideoFrames(video);
-    this._rvfcFiredSincePoll = false;
-
-    // One-shot rVFC callback: never re-arms per frame (avoids 60-120Hz main-thread +
-    // compositor metadata IPC overhead). Re-armed at most once per 700ms poll when needed.
-    this._rvfcCallback = () => {
-      this._rvfcId = null;
-      this._rvfcVideoEl = null;
-      if (
-        this.closed ||
-        this._watchdogToken !== token ||
-        this.videoEl !== video ||
-        this.remoteStream !== stream
-      ) {
-        return;
-      }
-      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') {
-        this._lastRvfcMs = null;
-        this._rvfcFiredSincePoll = false;
-        this._resetDecoderWatchdogBaseline();
-        return;
-      }
-      this._lastRvfcMs = performance.now();
-      this._rvfcFiredSincePoll = true;
-    };
-
-    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
-      this._visibilityChangeHandler = () => {
-        if (this.closed || this._watchdogToken !== token) return;
-        if (document.visibilityState !== 'visible') {
-          this._cancelRvfc();
-          this._lastRvfcMs = null;
-          this._rvfcFiredSincePoll = false;
-          this._lastWatchdogTotalVideoFrames = null;
-          this._resetDecoderWatchdogBaseline();
-        } else if (this._firstFrameReady) {
-          this._lastWatchdogTotalVideoFrames = this._readTotalVideoFrames(this.videoEl);
-          this._rvfcFiredSincePoll = false;
-          if (this._lastWatchdogTotalVideoFrames === null) {
-            this._scheduleRvfc();
-          }
-        }
-      };
-      document.addEventListener('visibilitychange', this._visibilityChangeHandler);
-    }
-
-    if (video && typeof video.addEventListener === 'function') {
-      this._watchdogVideoEl = video;
-      this._videoPauseHandler = () => {
-        if (this.closed || this._watchdogToken !== token) return;
-        this._rvfcFiredSincePoll = false;
-        this._resetDecoderWatchdogBaseline();
-      };
-      video.addEventListener('pause', this._videoPauseHandler);
-    }
-
-    // Prefer zero-hook getVideoPlaybackQuality().totalVideoFrames when available;
-    // only register a single-shot rVFC probe when playback quality API is absent.
-    if (this._lastWatchdogTotalVideoFrames === null) {
-      this._scheduleRvfc();
-    }
-    this._watchdogTimer = setInterval(() => {
-      void this._pollDecoderWatchdog();
-    }, DECODER_WATCHDOG_INTERVAL_MS);
-  }
-
-  _stopDecoderWatchdog() {
-    this._watchdogToken += 1;
-    this._watchdogInFlight = false;
-    if (this._watchdogTimer) {
-      clearInterval(this._watchdogTimer);
-      this._watchdogTimer = null;
-    }
-    this._cancelRvfc();
-    this._rvfcCallback = null;
-    this._lastRvfcMs = null;
-    this._rvfcFiredSincePoll = false;
-    this._lastWatchdogTotalVideoFrames = null;
-    if (
-      this._visibilityChangeHandler &&
-      typeof document !== 'undefined' &&
-      typeof document.removeEventListener === 'function'
-    ) {
-      try {
-        document.removeEventListener('visibilitychange', this._visibilityChangeHandler);
-      } catch (_) {}
-    }
-    this._visibilityChangeHandler = null;
-    if (
-      this._watchdogVideoEl &&
-      this._videoPauseHandler &&
-      typeof this._watchdogVideoEl.removeEventListener === 'function'
-    ) {
-      try {
-        this._watchdogVideoEl.removeEventListener('pause', this._videoPauseHandler);
-      } catch (_) {}
-    }
-    this._watchdogVideoEl = null;
-    this._videoPauseHandler = null;
-    this._watchdogState = createInitialDecoderWatchdogState();
-  }
-
-  _checkDecoderWatchdogPreconditions() {
-    const firstFrameReady = Boolean(this._firstFrameReady);
-    const visible = typeof document === 'undefined' || document.visibilityState === 'visible';
-    const videoEl = this.videoEl;
-    const paused = !videoEl || Boolean(videoEl.paused);
-    const healthy = this.getConnectionHealth() === 'healthy';
-    return {
-      ok: firstFrameReady && visible && !paused && healthy,
-      firstFrameReady,
-      visible,
-      paused,
-      healthy,
-    };
-  }
-
-  _handleWatchdogPreconditionFailure(pre) {
-    if (!pre.visible || pre.paused || !pre.healthy) {
-      this._lastRvfcMs = null;
-      this._rvfcFiredSincePoll = false;
-      this._lastWatchdogTotalVideoFrames = null;
-    }
-    this._resetDecoderWatchdogBaseline();
-  }
-
-  async _pollDecoderWatchdog() {
-    if (this.closed || this._watchdogInFlight) return;
-    const pre = this._checkDecoderWatchdogPreconditions();
-    if (!pre.ok) {
-      this._handleWatchdogPreconditionFailure(pre);
-      return;
-    }
-
-    const videoEl = this.videoEl;
-    const hasRvfc = typeof videoEl?.requestVideoFrameCallback === 'function';
-    const now = performance.now();
-
-    // Fast path 1 (zero compositor hooks, zero getStats): synchronous totalVideoFrames check.
-    const totalVideoFrames = this._readTotalVideoFrames(videoEl);
-    if (totalVideoFrames !== null) {
-      const prevTotal = this._lastWatchdogTotalVideoFrames;
-      this._lastWatchdogTotalVideoFrames = totalVideoFrames;
-      if (prevTotal !== null && totalVideoFrames > prevTotal) {
-        this._lastRvfcMs = now;
-        this._rvfcFiredSincePoll = false;
-        this._cancelRvfc();
-        this._resetDecoderWatchdogBaseline();
-        return;
-      }
-      // No playback quality progress yet: arm one-shot rVFC probe if available so any
-      // presented frame updates _lastRvfcMs, then fall through to getStats() stall check.
-      if (hasRvfc) {
-        this._scheduleRvfc();
-      }
-    } else if (hasRvfc) {
-      // Fast path 2 (at most 1.4Hz one-shot rVFC probe when playback quality API is absent).
-      if (
-        this._rvfcFiredSincePoll ||
-        (isFiniteNumber(this._lastRvfcMs) && now - this._lastRvfcMs < DECODER_WATCHDOG_RVFC_RECENT_MS)
-      ) {
-        this._rvfcFiredSincePoll = false;
-        this._resetDecoderWatchdogBaseline();
-        this._scheduleRvfc();
-        return;
-      }
-      this._scheduleRvfc();
-    }
-
-    const pc = this.pc;
-    if (!pc || typeof pc.getStats !== 'function') {
-      this._resetDecoderWatchdogBaseline();
-      return;
-    }
-
-    const token = this._watchdogToken;
-    this._watchdogInFlight = true;
-    let report;
-    try {
-      report = await pc.getStats();
-    } catch (_) {
-      return;
-    } finally {
-      if (this._watchdogToken === token) {
-        this._watchdogInFlight = false;
-      }
-    }
-
-    if (this.closed || this._watchdogToken !== token || this.pc !== pc || this.videoEl !== videoEl) {
-      return;
-    }
-    const postPre = this._checkDecoderWatchdogPreconditions();
-    if (!postPre.ok) {
-      this._handleWatchdogPreconditionFailure(postPre);
-      return;
-    }
-
-    const videoInbound = findVideoInboundStat(report);
-    const prevLastIdrMs = this._watchdogState?.lastWatchdogIdrMs ?? null;
-    const result = evaluateRuntimeDecoderStall(this._watchdogState, {
-      now: performance.now(),
-      firstFrameReady: postPre.firstFrameReady,
-      visible: postPre.visible,
-      paused: postPre.paused,
-      healthy: postPre.healthy,
-      hasRvfc,
-      lastRvfcMs: this._lastRvfcMs,
-      packetsReceived: videoInbound?.packetsReceived ?? null,
-      framesDecoded: videoInbound?.framesDecoded ?? null,
-    });
-    this._watchdogState = result.nextState;
-
-    if (result.triggerIdr) {
-      const sent = this.requestIdr();
-      if (sent === false) {
-        this._watchdogState = {
-          ...result.nextState,
-          lastWatchdogIdrMs: prevLastIdrMs,
-        };
-      }
-    }
+  _isStallDetectionEligible() {
+    if (!this._firstFrameReady || !this.videoEl || this.videoEl.paused) return false;
+    if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return false;
+    return this.getConnectionHealth() === 'healthy';
   }
 
   _startStatsLoop() {
@@ -1998,8 +1439,6 @@ export class WebRtcStreamSession {
     this.statsIntervalMs = resolveStatsPollingIntervalMs({
       uiVisible: this.statsUiVisible,
       abrActive: this.statsAbrActive,
-      jitterMode: this.jitterMode,
-      jitterElevated: this._isUltraJitterElevated(),
     });
     this.statsTimer = setInterval(() => {
       this._pollStats();
@@ -2101,6 +1540,7 @@ export class WebRtcStreamSession {
       const packetsLost = videoInbound.packetsLost || 0;
       const bytesReceived = videoInbound.bytesReceived || 0;
 
+      const stallEligible = this._isStallDetectionEligible();
       if (prev) {
         const dtSec = Math.max((videoInbound.timestamp - prev.timestamp) / 1000, 0.001);
         const dFrames = Math.max(0, framesDecoded - prev.framesDecoded);
@@ -2117,12 +1557,33 @@ export class WebRtcStreamSession {
         jitterBufferMs = dJbEmitted > 0 ? (dJbDelay / dJbEmitted) * 1000 : 0;
         const totalPkts = dRecv + dLost;
         lossPct = totalPkts > 0 ? (dLost / totalPkts) * 100 : 0;
+
+        // Lightweight stalled-decoder fallback inside the single stats loop:
+        // packets arriving (>=30) with zero decoded frames while visible, playing, and healthy.
+        const pollGapMs = prev.now != null ? now - prev.now : 0;
+        if (
+          stallEligible &&
+          prev.stallEligible &&
+          packetsReceived >= prev.packetsReceived &&
+          framesDecoded >= prev.framesDecoded &&
+          pollGapMs >= 0 &&
+          pollGapMs <= this.statsIntervalMs + 2000 &&
+          dRecv >= STALL_MIN_PACKETS &&
+          dFrames === 0 &&
+          (this._lastStallIdrMs === null || now - this._lastStallIdrMs >= STALL_IDR_COOLDOWN_MS)
+        ) {
+          if (this.requestIdr()) {
+            this._lastStallIdrMs = now;
+          }
+        }
       } else if (videoInbound.framesPerSecond != null) {
         fps = videoInbound.framesPerSecond;
       }
 
       this.prevVideoStats = {
         timestamp: videoInbound.timestamp,
+        now,
+        stallEligible,
         framesDecoded,
         totalDecodeTime,
         jbDelay,
@@ -2132,8 +1593,6 @@ export class WebRtcStreamSession {
         bytesReceived,
       };
     }
-
-    this._updateJitterBufferTarget(lossPct, rttMs, jitterMs, now);
 
     const dpr = typeof window !== 'undefined' ? (window.devicePixelRatio || 1) : 1;
     const videoWidth = this.videoEl?.videoWidth || videoInbound?.frameWidth || 0;
@@ -2153,14 +1612,10 @@ export class WebRtcStreamSession {
         ch = rect.height || 0;
         this._cachedVideoRect = { width: cw, height: ch };
       }
-      if (videoWidth > 0 && videoHeight > 0 && cw > 0 && ch > 0) {
-        const va = videoWidth / videoHeight;
-        const ea = cw / ch;
-        if (ea > va) cw = ch * va;
-        else if (ea < va) ch = cw / va;
-      }
-      renderWidth = Math.round(cw * dpr);
-      renderHeight = Math.round(ch * dpr);
+      const fitMode = this.callbacks.getVideoFitMode?.() || this.videoEl.style?.objectFit || 'contain';
+      const content = computeVideoContentRect(cw, ch, videoWidth, videoHeight, fitMode);
+      renderWidth = Math.round(content.width * dpr);
+      renderHeight = Math.round(content.height * dpr);
     }
 
     const summary = {
@@ -2204,18 +1659,19 @@ export class WebRtcStreamSession {
     }
   }
 
-  _applyReceiverJitterBufferTarget(receiver, targetMs, lastTargetKey) {
-    if (!receiver || targetMs === null || targetMs === this[lastTargetKey]) {
+  _applyVideoJitterBufferTarget(receiver, targetMs) {
+    if (!receiver || targetMs === null || targetMs === undefined || targetMs === this.lastAppliedJitterTargetMs) {
       return false;
     }
     const hasJbTarget = 'jitterBufferTarget' in receiver;
     const hasPlayoutHint = 'playoutDelayHint' in receiver;
     if (!hasJbTarget && !hasPlayoutHint) return false;
 
+    const isAuto = targetMs === 'auto';
     let applied = false;
     if (hasJbTarget) {
       try {
-        receiver.jitterBufferTarget = targetMs;
+        receiver.jitterBufferTarget = isAuto ? null : targetMs;
         applied = true;
       } catch (_) {
         // Fall back to legacy playoutDelayHint if jitterBufferTarget fails
@@ -2223,64 +1679,27 @@ export class WebRtcStreamSession {
     }
     if (!applied && hasPlayoutHint) {
       try {
-        receiver.playoutDelayHint = targetMs / 1000;
+        receiver.playoutDelayHint = isAuto ? null : targetMs / 1000;
         applied = true;
       } catch (_) {
         // Ignore browser-specific playoutDelayHint validation errors
       }
     }
     if (applied) {
-      this[lastTargetKey] = targetMs;
+      this.lastAppliedJitterTargetMs = targetMs;
     }
     return applied;
   }
 
-  _applyVideoJitterBufferTarget(receiver, targetMs) {
-    return this._applyReceiverJitterBufferTarget(receiver, targetMs, 'lastAppliedJitterTargetMs');
-  }
-
-  _applyAudioJitterBufferTarget(receiver, targetMs) {
-    return this._applyReceiverJitterBufferTarget(receiver, targetMs, 'lastAppliedAudioJitterTargetMs');
-  }
-
-  _updateJitterBufferTarget(lossPct, rttMs, jitterMs, now) {
-    const pc = this.pc;
-    if (!pc) return;
-    const receivers = pc.getReceivers();
-    const videoReceiver = receivers.find((r) => r.track?.kind === 'video');
-    if (!videoReceiver) return;
-
-    const { targetMs, nextCleanSinceMs, nextBaselineRttMs } = resolveJitterBufferTarget({
-      jitterMode: this.jitterMode,
-      lossPct,
-      rttMs,
-      jitterMs,
-      baselineRttMs: this.baselineRttMs,
-      now,
-      cleanSinceMs: this.cleanSinceMs,
-    });
-    this.cleanSinceMs = nextCleanSinceMs;
-    this.baselineRttMs = nextBaselineRttMs;
-
-    if (targetMs !== null) {
-      const changed = this._applyVideoJitterBufferTarget(videoReceiver, targetMs);
-      const audioReceiver = receivers.find((r) => r.track?.kind === 'audio');
-      if (audioReceiver) {
-        this._applyAudioJitterBufferTarget(audioReceiver, targetMs);
-      }
-      if (changed) {
-        this._syncStatsPollingInterval();
-      }
-    }
-  }
-
   async disconnect({ beacon = false, notifyServer = true } = {}) {
     this.closed = true;
+    this.lifetime.abort();
+    for (const finish of this._clipboardPending.values()) finish(false);
     this._cancelFirstFrame?.();
     this._cancelFirstFrame = null;
     this._firstFrameReady = false;
+    this._lastStallIdrMs = null;
     this._stopStatsLoop();
-    this._stopDecoderWatchdog();
 
     const sid = this.sessionId;
     this.sessionId = null;
@@ -2326,7 +1745,6 @@ export class WebRtcStreamSession {
     this.remoteStream = null;
     this.remoteAudioTrack = null;
     this.lastAppliedJitterTargetMs = null;
-    this.lastAppliedAudioJitterTargetMs = null;
     this.statsInFlight = false;
 
     if (notifyServer && sid) {

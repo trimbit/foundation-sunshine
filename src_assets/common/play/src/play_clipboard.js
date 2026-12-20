@@ -28,22 +28,46 @@ export function isEditableElement(el) {
   return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || Boolean(el.isContentEditable);
 }
 
+function bytesToHex(bytes) {
+  let out = '';
+  for (let i = 0; i < bytes.length; i += 1) {
+    out += bytes[i].toString(16).padStart(2, '0');
+  }
+  return out;
+}
+
+export function pngBytesSignature(bytes) {
+  if (!bytes || typeof bytes.byteLength !== 'number' || bytes.byteLength <= 0) return '';
+  const view = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  const head = view.subarray(0, Math.min(32, view.byteLength));
+  const tailStart = Math.max(0, view.byteLength - 32);
+  const tail = view.subarray(tailStart, view.byteLength);
+  return `png:${view.byteLength}:${bytesToHex(head)}:${bytesToHex(tail)}`;
+}
+
 export function pngSignature(base64) {
-  if (!base64) return '';
-  return `${base64.length}:${base64.slice(0, 32)}:${base64.slice(-32)}`;
+  if (!base64 || typeof base64 !== 'string') return '';
+  try {
+    const binary = atob(base64);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i += 1) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    return pngBytesSignature(bytes);
+  } catch {
+    return `b64:${base64.length}:${base64.slice(0, 32)}:${base64.slice(-32)}`;
+  }
 }
 
 export async function pngBlobSignature(blob) {
   if (!blob || typeof blob.size !== 'number' || blob.size <= 0) return '';
   if (typeof blob.slice !== 'function' || typeof blob.arrayBuffer !== 'function') {
-    return `blob:${blob.size}`;
+    return `png:${blob.size}`;
   }
-  const toHex = (buf) =>
-    Array.from(new Uint8Array(buf), (b) => b.toString(16).padStart(2, '0')).join('');
-  const head = await blob.slice(0, 32).arrayBuffer();
+  const head = new Uint8Array(await blob.slice(0, 32).arrayBuffer());
   const tailStart = Math.max(0, blob.size - 32);
-  const tail = await blob.slice(tailStart, blob.size).arrayBuffer();
-  return `blob:${blob.size}:${toHex(head)}:${toHex(tail)}`;
+  const tail = new Uint8Array(await blob.slice(tailStart, blob.size).arrayBuffer());
+  return `png:${blob.size}:${bytesToHex(head)}:${bytesToHex(tail)}`;
 }
 
 export function isNativeClientPasteEvent(e, isMacClient) {
@@ -156,6 +180,8 @@ export class PlayClipboardController {
   }
 
   resetSessionState() {
+    this.lastClipboardText = '';
+    this.lastClipboardPngSig = '';
     this.cancelPendingPaste();
     this._clearCompoundPending();
     this.pendingRemoteClipboardText = null;
@@ -357,50 +383,55 @@ export class PlayClipboardController {
     inputHandler.sendKeyCombo(combo.modifierVks, combo.keyVk, combo.modifiersMask);
   }
 
+  async _sendLocalPayload(session, payload, { force = false } = {}) {
+    let pngSig = '';
+    let text = '';
+    let sent;
+    if (payload.kind === 'png') {
+      pngSig = payload.sig || (payload.base64 ? pngSignature(payload.base64) : await pngBlobSignature(payload.blob));
+      if (!pngSig) return { ok: false, sent: false };
+      if (!force && pngSig === this.lastClipboardPngSig) return { ok: true, sent: false };
+      if (payload.blob && session.sendClipboardPngBlob) {
+        sent = await session.sendClipboardPngBlob(payload.blob);
+      } else {
+        const base64 = payload.base64 || await blobToBase64(payload.blob);
+        sent = await session.sendClipboardPng(base64);
+      }
+    } else {
+      text = payload.text;
+      if (!text) return { ok: false, sent: false };
+      if (!force && text === this.lastClipboardText) return { ok: true, sent: false };
+      sent = await session.sendClipboardText(text);
+    }
+
+    if (!sent || session.closed) return { ok: false, sent: false };
+    this.lastClipboardText = text;
+    this.lastClipboardPngSig = pngSig;
+    this.pendingRemoteClipboardText = null;
+    this.pendingRemoteClipboardPngBlob = null;
+    return { ok: true, sent: true };
+  }
+
   async syncAndTriggerRemotePaste(payload, combo, token) {
-    const doc = this._getDocument();
     const session = this._getSession();
-    if (token !== this.pasteToken || !this._isStreaming() || !session || (doc && !doc.hasFocus())) {
-      return;
-    }
+    if (!session || token !== this.pasteToken || !this._isStreaming()) return;
+    const doc = this._getDocument();
+    if (doc && !doc.hasFocus()) return;
 
-    let didSync = false;
-    if (payload?.kind === 'png' && (payload.blob || payload.base64)) {
-      const sig = payload.sig || (payload.base64 ? pngSignature(payload.base64) : await pngBlobSignature(payload.blob));
-      if (sig && sig !== this.lastClipboardPngSig) {
-        this.lastClipboardPngSig = sig;
-        this.lastClipboardText = '';
-        this.pendingRemoteClipboardText = null;
-        this.pendingRemoteClipboardPngBlob = null;
-        if (payload.blob && typeof session.sendClipboardPngBlob === 'function') {
-          didSync = Boolean(await session.sendClipboardPngBlob(payload.blob));
-        } else {
-          const base64 = payload.base64 || (payload.blob ? await blobToBase64(payload.blob) : '');
-          didSync = base64 ? Boolean(await session.sendClipboardPng(base64)) : false;
-        }
+    if (payload) {
+      const synced = await this._sendLocalPayload(session, payload).catch(() => ({ ok: false, sent: false }));
+      if (token !== this.pasteToken) return;
+      if (!synced.ok) {
+        this._onToast('Clipboard sync failed');
+        return;
       }
-    } else if (payload?.kind === 'text' && payload.text) {
-      if (payload.text !== this.lastClipboardText) {
-        this.lastClipboardText = payload.text;
-        this.lastClipboardPngSig = '';
-        this.pendingRemoteClipboardText = null;
-        this.pendingRemoteClipboardPngBlob = null;
-        didSync = Boolean(await session.sendClipboardText(payload.text));
+      // Legacy hosts do not acknowledge pasteboard writes; only settle when new content was sent.
+      if (synced.sent && !session.clipboardAck) {
+        const delay = payload.kind === 'png' ? this._syncSettleDelayPngMs : this._syncSettleDelayTextMs;
+        if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
       }
     }
-
-    if (didSync) {
-      // Give the host clipboard worker (NSPasteboard / Win32 clipboard) a brief window to apply the inbound item
-      const settleMs = payload?.kind === 'png' ? this._syncSettleDelayPngMs : this._syncSettleDelayTextMs;
-      if (settleMs > 0) {
-        await new Promise((resolve) => setTimeout(resolve, settleMs));
-      }
-    }
-
-    if (token !== this.pasteToken || !this._isStreaming() || !this._getSession() || (doc && !doc.hasFocus())) {
-      return;
-    }
-    this.sendRemotePasteCombo(combo);
+    if (token === this.pasteToken) this.sendRemotePasteCombo(combo);
   }
 
   handlePasteShortcut(e, combo) {
@@ -431,9 +462,7 @@ export class PlayClipboardController {
       this.readLocalPayload(true)
         .then((payload) => this.syncAndTriggerRemotePaste(payload, combo, token))
         .catch(() => {
-          if (token === this.pasteToken) {
-            this.sendRemotePasteCombo(combo);
-          }
+          if (token === this.pasteToken) this._onToast('Clipboard sync failed');
         });
       return true;
     }
@@ -463,60 +492,90 @@ export class PlayClipboardController {
     const session = this._getSession();
     if (!session || !this._isEnabled()) return;
     const nav = this._getNavigator();
+    if (!nav?.clipboard?.read && !nav?.clipboard?.readText) return;
 
-    if (nav?.clipboard?.read && explicit) {
-      try {
-        const items = await nav.clipboard.read();
-        for (const item of items) {
-          if (item.types.includes('image/png')) {
-            const blob = await item.getType('image/png');
-            if (blob) {
-              this.lastClipboardPngSig = await pngBlobSignature(blob);
-              this.lastClipboardText = '';
-              this.pendingRemoteClipboardText = null;
-              this.pendingRemoteClipboardPngBlob = null;
-              if (typeof session.sendClipboardPngBlob === 'function') {
-                await session.sendClipboardPngBlob(blob);
-              } else {
-                const base64 = await blobToBase64(blob);
-                await session.sendClipboardPng(base64);
-              }
-              this._onToast('Clipboard image synced');
-              return;
-            }
-          }
-          if (item.types.includes('text/plain')) {
-            const blob = await item.getType('text/plain');
-            const text = await blob.text();
-            if (text) {
-              this.lastClipboardText = text;
-              this.lastClipboardPngSig = '';
-              this.pendingRemoteClipboardText = null;
-              this.pendingRemoteClipboardPngBlob = null;
-              await session.sendClipboardText(text);
-              this._onToast('Clipboard text synced');
-              return;
-            }
-          }
+    const payload = await this.readLocalPayload(explicit);
+    if (!payload) {
+      if (explicit && nav?.clipboard?.readText) {
+        try {
+          await nav.clipboard.readText();
+        } catch (_) {
+          this._onToast('Clipboard read denied by browser');
         }
-      } catch (_) {
-        // Fall through to readText
+      }
+      return;
+    }
+
+    const synced = await this._sendLocalPayload(session, payload, { force: explicit }).catch(() => ({ ok: false, sent: false }));
+    if (explicit && !session.closed) {
+      if (!synced.ok) this._onToast('Clipboard sync failed');
+      else this._onToast(payload.kind === 'png' ? 'Clipboard image synced' : 'Clipboard text synced');
+    }
+  }
+
+  async syncBidirectional(explicit = true) {
+    if (!this._isStreaming() || !this._getSession() || !this._isEnabled()) return;
+    if (this.hasPendingRemoteClipboard()) {
+      const hadText = Boolean(this.pendingRemoteClipboardText);
+      await this.flushPendingRemoteClipboard();
+      if (!this.hasPendingRemoteClipboard()) {
+        if (explicit) {
+          this._onToast(hadText ? 'Remote clipboard copied locally' : 'Remote image copied locally');
+        }
+        return;
+      }
+    }
+    await this.syncToHost(explicit);
+  }
+
+  async triggerVirtualPaste() {
+    const session = this._getSession();
+    if (!this._isStreaming() || !session) return;
+    const combo = getHostClipboardCombo('paste', this._getHostPlatform() || 'macos');
+    this.cancelPendingPaste();
+    const token = ++this.pasteToken;
+
+    if (!this._isEnabled()) {
+      this.sendRemotePasteCombo(combo);
+      return;
+    }
+
+    if (this.hasPendingRemoteClipboard()) {
+      await this.flushPendingRemoteClipboard();
+      if (token !== this.pasteToken || !this._isStreaming()) return;
+      if (this.hasPendingRemoteClipboard()) {
+        // Remote clipboard has not synced down locally yet; avoid clobbering host with stale local text.
+        this.sendRemotePasteCombo(combo);
+        return;
       }
     }
 
-    if (nav?.clipboard?.readText) {
-      try {
-        const text = await nav.clipboard.readText();
-        if (text && (explicit || text !== this.lastClipboardText)) {
-          this.lastClipboardText = text;
-          this.lastClipboardPngSig = '';
-          session.sendClipboardText(text);
-          if (explicit) this._onToast('Clipboard text synced');
-        }
-      } catch (_) {
-        if (explicit) this._onToast('Clipboard read denied by browser');
-      }
+    let payload = null;
+    try {
+      payload = await this.readLocalPayload(true);
+    } catch (_) {
+      payload = null;
     }
+    if (token !== this.pasteToken || !this._isStreaming()) return;
+
+    if (payload) {
+      await this.syncAndTriggerRemotePaste(payload, combo, token);
+      return;
+    }
+    this.sendRemotePasteCombo(combo);
+  }
+
+  async triggerVirtualCopy() {
+    const session = this._getSession();
+    const inputHandler = this._getInputHandler();
+    if (!this._isStreaming() || !session || !inputHandler) return;
+
+    if (this.hasPendingRemoteClipboard()) {
+      await this.flushPendingRemoteClipboard();
+    }
+    const combo = getHostClipboardCombo('copy', this._getHostPlatform() || 'macos');
+    inputHandler.releaseKeyboardInputs();
+    inputHandler.sendKeyCombo(combo.modifierVks, combo.keyVk, combo.modifiersMask);
   }
 
   onWindowPaste(e) {
@@ -554,9 +613,7 @@ export class PlayClipboardController {
       pngBlobSignature(pngBlob)
         .then((sig) => this.syncAndTriggerRemotePaste({ kind: 'png', blob: pngBlob, sig }, combo, token))
         .catch(() => {
-          if (token === this.pasteToken) {
-            this.sendRemotePasteCombo(combo);
-          }
+          if (token === this.pasteToken) this._onToast('Clipboard sync failed');
         });
       return;
     }

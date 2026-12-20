@@ -1,24 +1,9 @@
 <template>
   <!-- JSON Import / Export Modal (Single Profile & All Profiles Bundle) -->
   <div v-if="open" class="cb-modal-backdrop" @pointerdown.stop @click.stop="emit('close')">
-    <div
-      :ref="(el) => onPanelEl && onPanelEl('transferModal', el)"
-      class="cb-modal"
-      :class="{
-        'cb-modal-custom-pos': hasCustomPos,
-        'cb-panel-dragging': dragging,
-      }"
-      :style="panelStyle"
-      @click.stop
-    >
-      <div
-        class="cb-ins-header cb-drag-header"
-        :title="$t('play.custom_drag_panel_hint')"
-        @pointerdown="emit('panel-pointerdown', 'transferModal', $event)"
-        @dblclick.stop="emit('reset-panel-position', 'transferModal')"
-      >
+    <div class="cb-modal" data-play-ui-surface="custom-buttons-modal" @click.stop>
+      <div class="cb-ins-header">
         <span class="cb-ins-title">
-          <GripVertical :size="13" class="cb-drag-icon" />
           <span>{{ $t('play.custom_import_export') }}</span>
         </span>
         <button type="button" class="cb-tbtn" @click="emit('close')">
@@ -174,36 +159,26 @@
 </template>
 
 <script setup>
-import { computed, getCurrentInstance, ref, watch } from 'vue';
-import { Check, Copy, Download, GripVertical, Upload, X } from 'lucide-vue-next';
+import { computed, ref, watch } from 'vue';
+import { useI18n } from 'vue-i18n';
+import { Check, Copy, Download, Upload, X } from 'lucide-vue-next';
 import {
+  MAX_IMPORT_JSON_BYTES,
   exportAllProfilesJson,
   exportProfileJson,
   parseImportedProfilesJson,
 } from './custom_buttons.js';
 
-const MAX_IMPORT_FILE_BYTES = 1024 * 1024;
-
 const props = defineProps({
   open: { type: Boolean, default: false },
-  openNonce: { type: Number, default: 0 },
   initialMode: { type: String, default: 'export' },
   initialTargetId: { type: String, default: null },
   state: { type: Object, required: true },
   activeProfile: { type: Object, default: null },
-  hasCustomPos: { type: Boolean, default: false },
-  dragging: { type: Boolean, default: false },
-  panelStyle: { type: Object, default: () => ({}) },
-  onPanelEl: { type: Function, default: null },
 });
 
-const emit = defineEmits(['close', 'panel-pointerdown', 'reset-panel-position', 'apply-import', 'toast']);
-const instance = getCurrentInstance();
-
-function t(key, params) {
-  const fn = instance?.proxy?.$t;
-  return typeof fn === 'function' ? fn(key, params) : key;
-}
+const emit = defineEmits(['close', 'apply-import', 'toast']);
+const { t } = useI18n();
 
 const mode = ref('export');
 const exportScope = ref('current');
@@ -246,7 +221,7 @@ function initFromProps() {
 }
 
 watch(
-  () => [props.open, props.openNonce],
+  () => [props.open, props.initialMode, props.initialTargetId],
   ([isOpen]) => {
     if (isOpen) {
       initFromProps();
@@ -274,11 +249,11 @@ const exportSummaryText = computed(() => {
 
 const importPreview = computed(() => {
   if (mode.value !== 'import') {
-    return { ok: false, profiles: [], summary: '', error: '' };
+    return { ok: false, profiles: [], globalOpacity: null, summary: '', error: '' };
   }
   const raw = text.value.trim();
   if (!raw) {
-    return { ok: false, profiles: [], summary: '', error: '' };
+    return { ok: false, profiles: [], globalOpacity: null, summary: '', error: '' };
   }
   try {
     const parsed = parseImportedProfilesJson(raw);
@@ -293,19 +268,24 @@ const importPreview = computed(() => {
             profiles: parsed.profiles.length,
             buttons: totalBtns,
           });
-    return { ok: true, profiles: parsed.profiles, globalOpacity: parsed.globalOpacity, summary, error: '' };
+    return {
+      ok: true,
+      parsed,
+      profiles: parsed.profiles,
+      globalOpacity: parsed.globalOpacity,
+      summary,
+      error: '',
+    };
   } catch (err) {
-    return { ok: false, profiles: [], summary: '', error: err?.message || 'Invalid JSON' };
+    return { ok: false, profiles: [], globalOpacity: null, summary: '', error: err?.message || 'Invalid JSON' };
   }
 });
 
 watch(
   () => importPreview.value,
   (preview) => {
-    if (mode.value === 'import' && preview.ok && preview.profiles.length === 1) {
-      if (!importName.value) {
-        importName.value = preview.profiles[0].name;
-      }
+    if (mode.value === 'import' && preview.ok && preview.profiles.length === 1 && !importName.value) {
+      importName.value = preview.profiles[0].name;
     }
   }
 );
@@ -362,8 +342,8 @@ function downloadExportJson() {
 
 function loadImportFile(file) {
   if (!file) return;
-  if (file.size > MAX_IMPORT_FILE_BYTES) {
-    error.value = 'Import file too large (max 1 MB)';
+  if (file.size > MAX_IMPORT_JSON_BYTES) {
+    error.value = `Import file too large (max ${Math.round(MAX_IMPORT_JSON_BYTES / 1024)} KB)`;
     return;
   }
   const reader = new FileReader();
@@ -394,79 +374,75 @@ function onImportFileDrop(e) {
 }
 
 function commitImportJson() {
-  try {
-    const parsed = parseImportedProfilesJson(text.value);
-    emit('apply-import', {
-      parsed,
-      importName: importName.value,
-      importStrategy: importStrategy.value,
-    });
-  } catch (err) {
-    error.value = err?.message || 'Invalid JSON';
+  error.value = '';
+  const preview = importPreview.value;
+  if (!preview.ok || !preview.parsed) {
+    error.value = preview.error || 'Invalid JSON';
+    return;
   }
+  emit('apply-import', {
+    parsed: preview.parsed,
+    importName: importName.value,
+    importStrategy: importStrategy.value,
+  });
 }
 </script>
 
 <style scoped>
-/* Transfer Modal */
 .cb-modal-backdrop {
   position: fixed;
   inset: 0;
-  z-index: var(--play-z-modal);
-  pointer-events: auto;
-  touch-action: none;
-  cursor: default !important;
   background: var(--play-surface-backdrop);
-  backdrop-filter: var(--play-blur-subtle);
-  -webkit-backdrop-filter: var(--play-blur-subtle);
+  z-index: var(--play-z-modal);
   display: flex;
   align-items: center;
   justify-content: center;
+  padding: 16px;
+  pointer-events: auto;
+  touch-action: none;
 }
 
 .cb-modal {
-  width: min(440px, calc(100vw - 24px));
-  border-radius: var(--play-radius-panel);
-  background: var(--play-surface-modal);
-  backdrop-filter: var(--play-blur-panel);
-  -webkit-backdrop-filter: var(--play-blur-panel);
+  width: min(500px, calc(100vw - 24px));
+  max-height: calc(100vh - 36px);
+  display: flex;
+  flex-direction: column;
+  border-radius: var(--play-radius-drawer);
+  background: rgba(16, 19, 27, 0.95);
   border: 1px solid var(--play-border-strong);
   color: var(--play-text);
   box-shadow: var(--play-shadow-drawer);
   overflow: hidden;
   touch-action: manipulation;
-  transition: opacity 140ms ease, border-color 140ms ease;
-}
-
-.cb-modal-custom-pos {
-  position: fixed;
 }
 
 .cb-modal-body {
-  padding: 12px;
+  padding: 10px 12px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  overflow-y: auto;
 }
 
 .cb-modal-toolbar {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
   flex-wrap: wrap;
-  gap: 6px;
-  margin-bottom: 8px;
 }
 
 .cb-modal-summary {
   font-size: 11px;
-  color: var(--play-accent-text);
-  padding: 5px 8px;
-  margin-bottom: 8px;
+  color: #93c5fd;
+  background: rgba(59, 130, 246, 0.14);
+  border: 1px solid rgba(96, 165, 250, 0.3);
   border-radius: 7px;
-  background: var(--play-accent-subtle);
-  border: 1px solid var(--play-border-accent);
+  padding: 5px 8px;
 }
 
 .cb-dropzone {
-  border-radius: 9px;
+  border-radius: 8px;
   transition: box-shadow 120ms ease;
 }
 
@@ -474,58 +450,56 @@ function commitImportJson() {
   box-shadow: 0 0 0 2px #38bdf8;
 }
 
-.cb-modal-preview {
-  margin-top: 8px;
-  padding: 6px 8px;
-  border-radius: 7px;
-  background: rgba(22, 163, 74, 0.18);
-  border: 1px solid rgba(134, 239, 172, 0.38);
-  color: #bbf7d0;
-  font-size: 11px;
-}
-
-.cb-import-options {
-  margin-top: 8px;
-  padding: 8px;
-  border-radius: 8px;
-  background: rgba(255, 255, 255, 0.05);
-  border: 1px solid rgba(255, 255, 255, 0.1);
-  display: flex;
-  flex-direction: column;
-  gap: 7px;
-}
-
 .cb-textarea {
   width: 100%;
+  min-height: 150px;
   padding: 8px;
   border-radius: 8px;
   border: 1px solid rgba(255, 255, 255, 0.16);
-  background: rgba(2, 6, 23, 0.54);
+  background: rgba(2, 6, 23, 0.72);
   color: #e2e8f0;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 11px;
-  cursor: text;
+  line-height: 1.45;
   resize: vertical;
   outline: none;
-  color-scheme: dark;
+  cursor: text;
 }
 
-.cb-textarea::placeholder {
-  color: var(--play-text-muted, #9898a6);
-  opacity: 0.85;
+.cb-modal-preview {
+  font-size: 11px;
+  color: #86efac;
+  background: rgba(22, 163, 74, 0.16);
+  border: 1px solid rgba(74, 222, 128, 0.35);
+  border-radius: 7px;
+  padding: 5px 8px;
+}
+
+.cb-import-options {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 7px 8px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.08);
 }
 
 .cb-modal-error {
-  margin-top: 6px;
-  color: #fca5a5;
   font-size: 11px;
+  color: #fca5a5;
+  background: rgba(220, 38, 38, 0.18);
+  border: 1px solid rgba(248, 113, 113, 0.35);
+  border-radius: 7px;
+  padding: 5px 8px;
 }
 
 .cb-modal-footer {
   display: flex;
+  align-items: center;
   justify-content: flex-end;
-  gap: 8px;
-  margin-top: 10px;
+  gap: 6px;
+  flex-wrap: wrap;
 }
 
 @media (max-width: 768px), (pointer: coarse) {

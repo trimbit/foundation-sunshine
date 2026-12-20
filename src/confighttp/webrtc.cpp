@@ -102,11 +102,12 @@ namespace confighttp::webrtc {
         apps_json.push_back(std::move(app_obj));
       }
 
+      const auto codec_caps = ::webrtc::probe_host_codec_capabilities();
       nlohmann::json codecs_json = nlohmann::json::array();
-      if (video::active_hevc_mode != 1) {
+      if (codec_caps.hevc_enabled) {
         codecs_json.push_back("hevc");
       }
-      if (video::active_av1_mode >= 2) {
+      if (codec_caps.av1_enabled) {
         codecs_json.push_back("av1");
       }
       codecs_json.push_back("h264");
@@ -163,8 +164,26 @@ namespace confighttp::webrtc {
         { "mic", mic_enabled },
         { "clipboard", clipboard_enabled },
         { "clipboardBlob", clipboard_enabled },
+        { "clipboardAck", false },
         { "clipboardFiles", clipboard_enabled },
         { "fileTransfer", true },
+        { "displayP3", false },
+        { "tenBit", {
+          { "h264", codec_caps.h264.supports_10bit },
+          { "hevc", codec_caps.hevc.supports_10bit },
+          { "av1", codec_caps.av1.supports_10bit },
+        } },
+        { "yuv444", {
+          { "h264", codec_caps.h264.supports_yuv444 },
+          { "hevc", codec_caps.hevc.supports_yuv444 },
+          { "av1", codec_caps.av1.supports_yuv444 },
+        } },
+        { "tenBitYuv444", {
+          { "h264", codec_caps.h264.supports_10bit_yuv444 },
+          { "hevc", codec_caps.hevc.supports_10bit_yuv444 },
+          { "av1", codec_caps.av1.supports_10bit_yuv444 },
+        } },
+        { "hdr", codec_caps.hevc.supports_hdr || codec_caps.av1.supports_hdr },
       };
 
       nlohmann::json out {
@@ -230,6 +249,11 @@ namespace confighttp::webrtc {
       req.audio_vbr = json_bool_or(body, "audioVbr", true);
       req.audio_silence_suppression = json_bool_or(body, "audioSilenceSuppression", true);
       req.full_range = json_bool_or(body, "fullRange", false);
+      req.bit_depth = json_int_or(body, "bitDepth", 8);
+      req.chroma_subsampling = json_string_or(body, "chromaSubsampling", "420");
+      req.color_space = json_string_or(body, "colorSpace", "bt709");
+      req.hdr_mode = json_string_or(body, "hdrMode", "sdr");
+      req.jitter_mode = ::webrtc::normalize_jitter_mode(json_string_or(body, "jitterMode", "ultra"));
       req.enable_abr = json_bool_or(body, "enableAbr", false);
       req.force_relay = json_bool_or(body, "forceRelay", false);
       req.packetsize = json_int_or(body, "packetsize", 0);
@@ -274,6 +298,12 @@ namespace confighttp::webrtc {
           { "audioPacketDurationMs", result.negotiated.audio_packet_duration_ms },
           { "audioVbr", result.negotiated.audio_vbr },
           { "audioSilenceSuppression", result.negotiated.audio_silence_suppression },
+          { "bitDepth", result.negotiated.bit_depth },
+          { "chromaSubsampling", result.negotiated.chroma_subsampling },
+          { "colorSpace", result.negotiated.color_space },
+          { "hdrMode", result.negotiated.hdr_mode },
+          { "fullRange", result.negotiated.full_range },
+          { "hevcProfileId", result.negotiated.hevc_profile_id },
           { "useVdd", result.negotiated.use_vdd },
           { "customScreenMode", result.negotiated.custom_screen_mode },
         } },

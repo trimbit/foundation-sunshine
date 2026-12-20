@@ -14,6 +14,7 @@ set(_LUMEN_EXT_HOST_SOURCES
     src/webrtc/webrtc_pacer.cpp src/webrtc/webrtc_pacer.h
     src/webrtc/webrtc_protocol.cpp src/webrtc/webrtc_protocol.h
     src/webrtc/webrtc_rtp.cpp src/webrtc/webrtc_rtp.h
+    src/webrtc/webrtc_startup_idr.cpp src/webrtc/webrtc_startup_idr.h
     src/webrtc/webrtc_transport.cpp src/webrtc/webrtc_transport.h
     src/confighttp/webrtc.cpp src/confighttp/webrtc.h
     src/confighttp/play.cpp src/confighttp/play.h

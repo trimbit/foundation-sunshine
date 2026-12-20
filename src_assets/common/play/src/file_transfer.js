@@ -2,6 +2,8 @@
  * Chunked HTTPS upload + directory browsing client for Lumen Web UI file transfer.
  */
 
+import { getCsrfHeaders, postJson } from './play_http.js';
+
 export const MAX_FILE_SIZE_BYTES = 100 * 1024 * 1024;
 export const DEFAULT_CHUNK_SIZE_BYTES = 4 * 1024 * 1024;
 
@@ -42,25 +44,14 @@ export function buildDownloadUrl(path) {
 }
 
 export async function setDefaultUploadDir(defaultDir = '') {
-  const res = await fetch('/api/files/config', {
-    method: 'POST',
-    credentials: 'same-origin',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ defaultDir }),
-  });
+  const res = await postJson('/api/files/config', { defaultDir });
   return parseJsonResponse(res);
 }
 
 export async function abortUploadSession(uploadId) {
   if (!uploadId) return;
   try {
-    await fetch('/api/files/upload/abort', {
-      method: 'POST',
-      credentials: 'same-origin',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ uploadId }),
-      keepalive: true,
-    });
+    await postJson('/api/files/upload/abort', { uploadId }, { keepalive: true });
   } catch {
     // Best-effort cleanup
   }
@@ -118,17 +109,15 @@ export async function uploadFileChunked(
 
   let uploadId = '';
   try {
-    const initRes = await fetch('/api/files/upload/init', {
-      method: 'POST',
-      credentials: 'same-origin',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
+    const initRes = await postJson(
+      '/api/files/upload/init',
+      {
         dir,
         filename: file.name,
         size: file.size,
-      }),
-      signal,
-    });
+      },
+      { signal }
+    );
     const initData = await parseJsonResponse(initRes);
     if (typeof initData.uploadId !== 'string' || !initData.uploadId) {
       throw new Error('Invalid upload session response: missing uploadId');
@@ -163,7 +152,10 @@ export async function uploadFileChunked(
           const chunkRes = await fetch(chunkUrl, {
             method: 'POST',
             credentials: 'same-origin',
-            headers: { 'Content-Type': 'application/octet-stream' },
+            headers: {
+              'Content-Type': 'application/octet-stream',
+              ...getCsrfHeaders(),
+            },
             body: slice,
             signal,
           });
@@ -193,13 +185,7 @@ export async function uploadFileChunked(
       }
     }
 
-    const finishRes = await fetch('/api/files/upload/finish', {
-      method: 'POST',
-      credentials: 'same-origin',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ uploadId }),
-      signal,
-    });
+    const finishRes = await postJson('/api/files/upload/finish', { uploadId }, { signal });
     const finishData = await parseJsonResponse(finishRes);
     uploadId = '';
     return finishData;

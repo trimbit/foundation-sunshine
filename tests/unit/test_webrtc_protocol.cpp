@@ -183,6 +183,14 @@ TEST(WebRtcProtocolTest, SdpCleaningFmtpAndProfileRanking) {
   EXPECT_EQ(webrtc::select_hevc_answer_fmtp(7680, 4320, 30), "level-id=180;profile-id=1;tier-flag=0;tx-mode=SRST");
   EXPECT_EQ(webrtc::select_hevc_answer_fmtp(7680, 4320, 60), "level-id=183;profile-id=1;tier-flag=0;tx-mode=SRST");
   EXPECT_EQ(webrtc::select_hevc_answer_fmtp(7680, 4320, 120), "level-id=186;profile-id=1;tier-flag=0;tx-mode=SRST");
+  EXPECT_EQ(
+    webrtc::select_hevc_answer_fmtp(3840, 2160, 120, "level-id=153;profile-id=1;tier-flag=1;tx-mode=MRST", 1),
+    "level-id=156;profile-id=1;tier-flag=1;tx-mode=MRST"
+  );
+  EXPECT_EQ(
+    webrtc::select_hevc_answer_fmtp(1920, 1080, 60, "profile-id=2;tier-flag=9;tx-mode=INVALID", 2),
+    "level-id=153;profile-id=2;tier-flag=0;tx-mode=SRST"
+  );
 
   const std::string sdp =
     "v=0\r\n"

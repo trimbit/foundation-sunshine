@@ -6,6 +6,13 @@ export const PLAY_SCENE_PRESETS_STORAGE_KEY = 'lumen.play.scenePresets.v1';
 export const BITRATE_MIN_MBPS = 1;
 export const BITRATE_MAX_MBPS = 500;
 export const VIDEO_FIT_MODES = ['contain', 'cover', 'fill'];
+export const TOUCH_MODES = ['ios', 'direct', 'trackpad'];
+export const SCALE_MIN = 1.0;
+export const SCALE_MAX = 2.0;
+export const SHARPNESS_MIN = 0;
+export const SHARPNESS_MAX = 0.75;
+export const TRACKPAD_SENS_MIN = 0.6;
+export const TRACKPAD_SENS_MAX = 3.0;
 
 export const BUILTIN_SCENE_PRESETS = [
   {
@@ -162,6 +169,10 @@ export function createDefaultPlayForm({ isCoarsePointer = false } = {}) {
     scale: 1.0,
     codec: 'auto',
     fullRange: true,
+    bitDepth: 8,
+    chromaSubsampling: '420',
+    colorSpace: 'bt709',
+    hdrMode: 'sdr',
     enableAbr: false,
     enableAdaptiveResolution: false,
     forceRelay: false,
@@ -230,11 +241,15 @@ export function normalizePlaySettings(saved, defaults = createDefaultPlayForm())
   if (typeof saved.bitrateMbps === 'number' && saved.bitrateMbps >= BITRATE_MIN_MBPS && saved.bitrateMbps <= BITRATE_MAX_MBPS) {
     out.bitrateMbps = Math.round(saved.bitrateMbps);
   }
-  if (typeof saved.scale === 'number' && saved.scale >= 1.0 && saved.scale <= 2.0) {
+  if (typeof saved.scale === 'number' && saved.scale >= SCALE_MIN && saved.scale <= SCALE_MAX) {
     out.scale = saved.scale;
   }
   if (['auto', 'av1', 'hevc', 'h264'].includes(saved.codec)) out.codec = saved.codec;
   if (typeof saved.fullRange === 'boolean') out.fullRange = saved.fullRange;
+  if (saved.bitDepth === 8 || saved.bitDepth === 10) out.bitDepth = saved.bitDepth;
+  if (['420', '444'].includes(saved.chromaSubsampling)) out.chromaSubsampling = saved.chromaSubsampling;
+  if (['bt709', 'p3', 'bt2020'].includes(saved.colorSpace)) out.colorSpace = saved.colorSpace;
+  if (['sdr', 'pq', 'hlg'].includes(saved.hdrMode)) out.hdrMode = saved.hdrMode;
   if (typeof saved.enableAbr === 'boolean') out.enableAbr = saved.enableAbr;
   if (typeof saved.enableAdaptiveResolution === 'boolean') out.enableAdaptiveResolution = saved.enableAdaptiveResolution;
   if (typeof saved.forceRelay === 'boolean') out.forceRelay = saved.forceRelay;
@@ -245,15 +260,15 @@ export function normalizePlaySettings(saved, defaults = createDefaultPlayForm())
   if (
     typeof saved.sharpness === 'number' &&
     Number.isFinite(saved.sharpness) &&
-    saved.sharpness >= 0 &&
-    saved.sharpness <= 0.75
+    saved.sharpness >= SHARPNESS_MIN &&
+    saved.sharpness <= SHARPNESS_MAX
   ) {
     out.sharpness = Math.round(saved.sharpness * 20) / 20;
   }
   if (['fit', 'native'].includes(saved.scaleMode)) out.scaleMode = saved.scaleMode;
   if (VIDEO_FIT_MODES.includes(saved.videoFitMode)) out.videoFitMode = saved.videoFitMode;
   if (PACKETSIZE_OPTIONS.includes(saved.packetsize)) out.packetsize = saved.packetsize;
-  if (['ultra', 'balanced'].includes(saved.jitterMode)) out.jitterMode = saved.jitterMode;
+  if (['ultra', 'balanced', 'smooth'].includes(saved.jitterMode)) out.jitterMode = saved.jitterMode;
   if (typeof saved.hostAudio === 'boolean') out.hostAudio = saved.hostAudio;
   if (typeof saved.muteAudio === 'boolean') out.muteAudio = saved.muteAudio;
   if (AUDIO_BITRATE_OPTIONS.includes(saved.audioBitrateKbps)) out.audioBitrateKbps = saved.audioBitrateKbps;
@@ -271,8 +286,12 @@ export function normalizePlaySettings(saved, defaults = createDefaultPlayForm())
   out.cursorMode = normalizeCursorMode(saved.cursorMode, saved.hideLocalCursor);
   if (typeof saved.hideLocalCursor === 'boolean') out.hideLocalCursor = saved.hideLocalCursor;
   if (['never', 'fullscreen', 'always'].includes(saved.captureShortcuts)) out.captureShortcuts = saved.captureShortcuts;
-  if (['ios', 'direct', 'trackpad'].includes(saved.touchMode)) out.touchMode = saved.touchMode;
-  if (typeof saved.trackpadSensitivity === 'number' && saved.trackpadSensitivity >= 0.6 && saved.trackpadSensitivity <= 3.0) {
+  if (TOUCH_MODES.includes(saved.touchMode)) out.touchMode = saved.touchMode;
+  if (
+    typeof saved.trackpadSensitivity === 'number' &&
+    saved.trackpadSensitivity >= TRACKPAD_SENS_MIN &&
+    saved.trackpadSensitivity <= TRACKPAD_SENS_MAX
+  ) {
     out.trackpadSensitivity = saved.trackpadSensitivity;
   }
   if (typeof saved.keyboardLift === 'boolean') out.keyboardLift = saved.keyboardLift;
@@ -380,15 +399,29 @@ function normalizeHudOrientationsMap(rawOrientations) {
   return out;
 }
 
+const hudOrientationsCache = new WeakMap();
+
+function cacheHudOrientations(store, orientations) {
+  if (store && typeof store === 'object') {
+    hudOrientationsCache.set(store, { ...orientations });
+  }
+}
+
 export function loadHudPosition({ storage, orientation } = {}) {
   const fallback = { custom: false, x: 0, y: 10 };
   const store = resolveStorage(storage);
   if (!store) return fallback;
   try {
     const raw = store.getItem(HUD_POS_STORAGE_KEY);
-    if (!raw) return fallback;
+    if (!raw) {
+      cacheHudOrientations(store, {});
+      return fallback;
+    }
     const saved = JSON.parse(raw);
-    if (!saved || typeof saved !== 'object') return fallback;
+    if (!saved || typeof saved !== 'object') {
+      cacheHudOrientations(store, {});
+      return fallback;
+    }
 
     const hasFiniteXY =
       typeof saved.x === 'number' &&
@@ -399,6 +432,7 @@ export function loadHudPosition({ storage, orientation } = {}) {
     // Structured orientation-aware format (v2)
     if (saved.orientations && typeof saved.orientations === 'object') {
       const orientations = normalizeHudOrientationsMap(saved.orientations);
+      cacheHudOrientations(store, orientations);
       const validOri = HUD_ORIENTATIONS.includes(orientation) ? orientation : null;
       const entry = validOri
         ? orientations[validOri]
@@ -431,7 +465,8 @@ export function loadHudPosition({ storage, orientation } = {}) {
       }
     }
 
-    // Legacy { x, y } storage format
+    // One-time legacy v1 { x, y } load boundary
+    cacheHudOrientations(store, {});
     if (hasFiniteXY) {
       return { custom: true, x: saved.x, y: saved.y };
     }
@@ -449,10 +484,18 @@ export function saveHudPosition(pos, { storage, orientation } = {}) {
       (typeof pos?.rx === 'number' && Number.isFinite(pos.rx) && typeof pos?.ry === 'number' && Number.isFinite(pos.ry)) ||
       Boolean(validOri);
 
+    const cachedOrientations =
+      store && typeof store === 'object' ? hudOrientationsCache.get(store) || {} : {};
+
     if (!pos?.custom) {
-      if (validOri && pos?.orientations && typeof pos.orientations === 'object') {
-        const nextOrientations = normalizeHudOrientationsMap(pos.orientations);
+      const baseOrientations =
+        pos?.orientations && typeof pos.orientations === 'object'
+          ? normalizeHudOrientationsMap(pos.orientations)
+          : { ...cachedOrientations };
+      if (validOri && Object.keys(baseOrientations).length > 0) {
+        const nextOrientations = { ...baseOrientations };
         delete nextOrientations[validOri];
+        cacheHudOrientations(store, nextOrientations);
         if (Object.keys(nextOrientations).length === 0) {
           store.removeItem(HUD_POS_STORAGE_KEY);
           return true;
@@ -468,29 +511,19 @@ export function saveHudPosition(pos, { storage, orientation } = {}) {
         );
         return true;
       }
+      cacheHudOrientations(store, {});
       store.removeItem(HUD_POS_STORAGE_KEY);
       return true;
     }
 
     if (!hasNormalizedFields) {
+      cacheHudOrientations(store, {});
       store.setItem(HUD_POS_STORAGE_KEY, JSON.stringify({ x: Math.round(pos.x), y: Math.round(pos.y) }));
       return true;
     }
 
-    // Merge with any previously saved orientation entries
-    let existingOrientations = {};
-    try {
-      const prevRaw = store.getItem(HUD_POS_STORAGE_KEY);
-      if (prevRaw) {
-        const prevParsed = JSON.parse(prevRaw);
-        if (prevParsed?.orientations) {
-          existingOrientations = normalizeHudOrientationsMap(prevParsed.orientations);
-        }
-      }
-    } catch (_) {}
-
     const nextOrientations = {
-      ...existingOrientations,
+      ...cachedOrientations,
       ...normalizeHudOrientationsMap(pos.orientations),
     };
 
@@ -506,6 +539,7 @@ export function saveHudPosition(pos, { storage, orientation } = {}) {
       }
     }
 
+    cacheHudOrientations(store, nextOrientations);
     const payload = {
       version: 2,
       x: Math.round(Number(pos.x) || 0),
@@ -783,21 +817,45 @@ export function snapHudPositionToNearestEdge({
   });
 }
 
-export function applyServerCapabilitiesToForm(form, serverConfig) {
-  if (!form || !serverConfig) return form;
-  if (!serverConfig.micEnabled) form.enableMic = false;
-  if (!serverConfig.clipboardEnabled) form.enableClipboard = false;
-  if (!serverConfig.hasTurnRelay) form.forceRelay = false;
-  if (form.codec !== 'auto' && Array.isArray(serverConfig.codecs) && !serverConfig.codecs.includes(form.codec)) {
-    form.codec = 'auto';
+// Older clients stored a list position. Hosts that supply IDs can now reorder apps freely.
+export function selectedAppId(apps, selection) {
+  const app = apps.find((a) => a.id === selection) ?? apps.find((a) => a.index === selection);
+  if (app) return app.id ?? app.index;
+  // A deleted ID must not silently launch another application. Index-only hosts
+  // have no stable identity to restore, so keep their original default selection.
+  return apps[0]?.id == null ? apps[0]?.index ?? selection : selection;
+}
+
+/**
+ * Purely derive effective stream options from persisted user preferences + current host capabilities.
+ * Never mutates the persisted `form` object so temporary host constraints never overwrite localStorage.
+ */
+export function deriveEffectivePlayOptions(form, serverConfig, { hasTurnRelay } = {}) {
+  if (!form || typeof form !== 'object') return {};
+  const effective = { ...form };
+  if (!serverConfig || typeof serverConfig !== 'object') {
+    if (hasTurnRelay !== undefined && !hasTurnRelay) {
+      effective.forceRelay = false;
+    }
+    return effective;
+  }
+
+  if (!serverConfig.micEnabled) effective.enableMic = false;
+  if (!serverConfig.clipboardEnabled) effective.enableClipboard = false;
+  const relayAvailable =
+    hasTurnRelay !== undefined ? Boolean(hasTurnRelay) : Boolean(serverConfig.hasTurnRelay);
+  if (!relayAvailable) effective.forceRelay = false;
+  if (
+    effective.codec !== 'auto' &&
+    Array.isArray(serverConfig.codecs) &&
+    !serverConfig.codecs.includes(effective.codec)
+  ) {
+    effective.codec = 'auto';
   }
   if (Array.isArray(serverConfig.apps) && serverConfig.apps.length > 0) {
-    const exists = serverConfig.apps.some((a) => a.index === form.appid);
-    if (!exists) {
-      form.appid = serverConfig.apps[0].index;
-    }
+    effective.appid = selectedAppId(serverConfig.apps, form.appid);
   }
-  return form;
+  return effective;
 }
 
 export function sanitizeStreamResolution(width, height) {
@@ -917,8 +975,9 @@ export function mapHudModeToHudState(hudMode) {
 }
 
 export function buildConnectOptions(form, serverConfig, { width, height, iceServers, hasTurnRelay }) {
-  const bitrateMbps = Math.max(BITRATE_MIN_MBPS, Math.min(BITRATE_MAX_MBPS, Math.round(Number(form.bitrateMbps) || 20)));
-  const fps = clampStreamFps(form.fps, DEFAULT_FPS);
+  const effective = deriveEffectivePlayOptions(form, serverConfig, { hasTurnRelay });
+  const bitrateMbps = Math.max(BITRATE_MIN_MBPS, Math.min(BITRATE_MAX_MBPS, Math.round(Number(effective.bitrateMbps) || 20)));
+  const fps = clampStreamFps(effective.fps, DEFAULT_FPS);
   const caps = serverConfig?.capabilities || {};
   return {
     bitrateMbps,
@@ -927,26 +986,30 @@ export function buildConnectOptions(form, serverConfig, { width, height, iceServ
       height,
       fps,
       bitrateKbps: bitrateMbps * 1000,
-      scale: caps.hidpiScale ? form.scale : 1.0,
-      codec: form.codec,
-      appid: form.appid,
-      useVdd: caps.virtualDisplay ? Boolean(form.useVdd) : false,
-      customScreenMode: caps.virtualDisplay ? form.customScreenMode : -1,
-      enableMic: Boolean(form.enableMic && serverConfig?.micEnabled),
-      enableClipboard: Boolean(form.enableClipboard && serverConfig?.clipboardEnabled),
-      hostAudio: Boolean(form.hostAudio),
-      muteAudio: Boolean(form.muteAudio),
-      audioBitrateKbps: form.audioBitrateKbps,
-      audioPacketDurationMs: form.audioPacketDurationMs,
-      audioVbr: Boolean(form.audioVbr),
-      audioSilenceSuppression: Boolean(form.audioSilenceSuppression),
-      fullRange: Boolean(form.fullRange),
-      enableAbr: Boolean(form.enableAbr),
-      enableAdaptiveResolution: Boolean(caps.adaptiveResolution && form.enableAdaptiveResolution),
-      forceRelay: Boolean(form.forceRelay && hasTurnRelay),
+      scale: caps.hidpiScale ? effective.scale : 1.0,
+      codec: effective.codec,
+      appid: effective.appid,
+      useVdd: caps.virtualDisplay ? Boolean(effective.useVdd) : false,
+      customScreenMode: caps.virtualDisplay ? effective.customScreenMode : -1,
+      enableMic: Boolean(effective.enableMic && serverConfig?.micEnabled),
+      enableClipboard: Boolean(effective.enableClipboard && serverConfig?.clipboardEnabled),
+      hostAudio: Boolean(effective.hostAudio),
+      muteAudio: Boolean(effective.muteAudio),
+      audioBitrateKbps: effective.audioBitrateKbps,
+      audioPacketDurationMs: effective.audioPacketDurationMs,
+      audioVbr: Boolean(effective.audioVbr),
+      audioSilenceSuppression: Boolean(effective.audioSilenceSuppression),
+      fullRange: Boolean(effective.fullRange),
+      bitDepth: Number(effective.bitDepth) === 10 ? 10 : 8,
+      chromaSubsampling: effective.chromaSubsampling === '444' ? '444' : '420',
+      colorSpace: ['p3', 'bt2020'].includes(effective.colorSpace) ? effective.colorSpace : 'bt709',
+      hdrMode: ['pq', 'hlg'].includes(effective.hdrMode) ? effective.hdrMode : 'sdr',
+      enableAbr: Boolean(effective.enableAbr),
+      enableAdaptiveResolution: Boolean(caps.adaptiveResolution && effective.enableAdaptiveResolution),
+      forceRelay: Boolean(effective.forceRelay && hasTurnRelay),
       iceServers: Array.isArray(iceServers) ? iceServers : [],
-      packetsize: form.packetsize,
-      jitterMode: form.jitterMode,
+      packetsize: effective.packetsize,
+      jitterMode: effective.jitterMode,
     },
   };
 }
@@ -1115,6 +1178,10 @@ const SCENE_PRESET_KEYS = [
   'scale',
   'codec',
   'fullRange',
+  'bitDepth',
+  'chromaSubsampling',
+  'colorSpace',
+  'hdrMode',
   'jitterMode',
   'enableAbr',
   'enableAdaptiveResolution',

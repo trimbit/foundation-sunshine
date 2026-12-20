@@ -29,6 +29,39 @@ import {
   encodeMultiControllerPacket,
   mapBrowserGamepadState,
 } from './moonlight_input.js';
+import { isEditableElement } from './play_clipboard.js';
+import { TRACKPAD_SENS_MAX, TRACKPAD_SENS_MIN } from './play_settings.js';
+import { computeVideoContentRect } from './webgl_renderer.js';
+
+export function createInitialTouchState() {
+  return {
+    activeMode: null,
+    lastTwoFingerCenter: null,
+    twoFingerStartCenter: null,
+    twoFingerStartDist: 0,
+    lastTwoFingerDist: 0,
+    twoFingerStartTime: 0,
+    twoFingerMoved: false,
+    twoFingerPinching: false,
+    threeFingerStartCenter: null,
+    lastThreeFingerCenter: null,
+    threeFingerStartTime: 0,
+    threeFingerMoved: false,
+    threeFingerDragging: false,
+    stageLeftHeld: false,
+    lastSingleTouch: null,
+    singleTouchStart: null,
+    singleTouchStartTime: 0,
+    singleTouchMoved: false,
+    longPressFired: false,
+    trackpadDragging: false,
+    trackpadDragMoved: false,
+    trackpadMoveRemX: 0,
+    trackpadMoveRemY: 0,
+    iosLocalPinchActive: false,
+    iosThreeFingerActive: false,
+  };
+}
 
 export function getVideoContentRect(videoEl, explicitFitMode = null) {
   const rect = videoEl.getBoundingClientRect();
@@ -38,56 +71,13 @@ export function getVideoContentRect(videoEl, explicitFitMode = null) {
     return { left: rect.left, top: rect.top, width: rect.width || 1, height: rect.height || 1 };
   }
 
-  let fitMode = explicitFitMode;
-  if (!fitMode) {
-    fitMode = videoEl.style?.objectFit || '';
-    if (!fitMode && typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
-      try {
-        fitMode = window.getComputedStyle(videoEl)?.objectFit || '';
-      } catch (_) {
-        fitMode = '';
-      }
-    }
-  }
-  const normalizedFit = fitMode === 'cover' || fitMode === 'fill' ? fitMode : 'contain';
-
-  if (normalizedFit === 'fill') {
-    return {
-      left: rect.left,
-      top: rect.top,
-      width: rect.width,
-      height: rect.height,
-    };
-  }
-
-  const videoAspect = vw / vh;
-  const elemAspect = rect.width / rect.height;
-  let contentW = rect.width;
-  let contentH = rect.height;
-  let offsetX = 0;
-  let offsetY = 0;
-
-  if (normalizedFit === 'cover') {
-    if (elemAspect > videoAspect) {
-      contentH = rect.width / videoAspect;
-      offsetY = (rect.height - contentH) / 2;
-    } else if (elemAspect < videoAspect) {
-      contentW = rect.height * videoAspect;
-      offsetX = (rect.width - contentW) / 2;
-    }
-  } else if (elemAspect > videoAspect) {
-    contentW = rect.height * videoAspect;
-    offsetX = (rect.width - contentW) / 2;
-  } else if (elemAspect < videoAspect) {
-    contentH = rect.width / videoAspect;
-    offsetY = (rect.height - contentH) / 2;
-  }
-
+  const fitMode = explicitFitMode || videoEl.style?.objectFit || 'contain';
+  const content = computeVideoContentRect(rect.width, rect.height, vw, vh, fitMode);
   return {
-    left: rect.left + offsetX,
-    top: rect.top + offsetY,
-    width: contentW,
-    height: contentH,
+    left: rect.left + content.offsetX,
+    top: rect.top + content.offsetY,
+    width: content.width,
+    height: content.height,
   };
 }
 
@@ -141,6 +131,7 @@ export class StreamInputHandler {
       trackpadSensitivity: Number(options.trackpadSensitivity) || 1.5,
       enableGamepad: options.enableGamepad !== false,
       swapGamepadButtons: Boolean(options.swapGamepadButtons),
+      fitMode: options.fitMode === 'cover' || options.fitMode === 'fill' ? options.fitMode : 'contain',
     };
 
     this.attached = false;
@@ -151,52 +142,32 @@ export class StreamInputHandler {
     this.lastCopyCutKeyTime = 0;
     this.pressedMouseButtons = new Set();
 
-    // Fractional accumulators for smooth trackpad / high-res wheel scrolling
+    // Fractional accumulators for smooth high-res wheel scrolling
     this.vScrollRemainder = 0;
     this.hScrollRemainder = 0;
-    this.trackpadMoveRemX = 0;
-    this.trackpadMoveRemY = 0;
 
-    // Touch gesture state
-    this.activeTouchMode = null;
-    this.lastTwoFingerCenter = null;
-    this.twoFingerStartCenter = null;
-    this.twoFingerStartDist = 0;
-    this.lastTwoFingerDist = 0;
-    this.twoFingerStartTime = 0;
-    this.twoFingerMoved = false;
-    this.twoFingerPinching = false;
-    this.threeFingerStartCenter = null;
-    this.lastThreeFingerCenter = null;
-    this.threeFingerStartTime = 0;
-    this.threeFingerMoved = false;
-    this.threeFingerDragging = false;
-    this.stageLeftHeld = false;
-    this.lastSingleTouch = null;
-    this.singleTouchStart = null;
-    this.singleTouchStartTime = 0;
-    this.singleTouchMoved = false;
+    // Consolidated touch gesture state & timers
+    this.touch = createInitialTouchState();
     this.longPressTimer = null;
-    this.longPressFired = false;
     this.pendingTapTimer = null;
     this.pendingTapPos = null;
-    this.trackpadDragging = false;
-    this.trackpadDragMoved = false;
-    this.lastTouchTime = 0;
+    this.iosVisualLongPressTimer = null;
 
     // Native iOS touch passthrough & Apple Pencil state
     this.nativeTouchIds = new Set();
-    this.iosLocalPinchActive = false;
-    this.iosVisualLongPressTimer = null;
-    this.iosThreeFingerActive = false;
     this.activePenPointerId = null;
     this.penInProximity = false;
+    this._usePointerEventsForMouse = false;
 
     // Gamepad tracking: browser index -> { slot, lastSig, lastButtonFlags }
     this.gamepadSlots = new Map();
     this.gamepadRafId = null;
 
     this._bindHandlers();
+  }
+
+  _resetTouchState() {
+    this.touch = createInitialTouchState();
   }
 
   updateOptions(patch = {}) {
@@ -214,7 +185,7 @@ export class StreamInputHandler {
         this.session.sendControlBinary(encodeMouseButtonPacket(btn, false));
       }
       this.pressedMouseButtons.clear();
-      this.stageLeftHeld = false;
+      this.touch.stageLeftHeld = false;
       this.options.swapMouseButtons = patch.swapMouseButtons;
     }
     if (patch.touchMode === 'ios' || patch.touchMode === 'direct' || patch.touchMode === 'trackpad') {
@@ -224,10 +195,16 @@ export class StreamInputHandler {
       this.options.touchMode = patch.touchMode;
     }
     if (typeof patch.trackpadSensitivity === 'number' && Number.isFinite(patch.trackpadSensitivity)) {
-      this.options.trackpadSensitivity = Math.max(0.4, Math.min(4.0, patch.trackpadSensitivity));
+      this.options.trackpadSensitivity = Math.max(
+        TRACKPAD_SENS_MIN,
+        Math.min(TRACKPAD_SENS_MAX, patch.trackpadSensitivity)
+      );
     }
     if (typeof patch.swapGamepadButtons === 'boolean') {
       this.options.swapGamepadButtons = patch.swapGamepadButtons;
+    }
+    if (patch.fitMode === 'contain' || patch.fitMode === 'cover' || patch.fitMode === 'fill') {
+      this.options.fitMode = patch.fitMode;
     }
   }
 
@@ -313,9 +290,27 @@ export class StreamInputHandler {
     this._onTouchStart = (e) => this._handleTouchStart(e);
     this._onTouchMove = (e) => this._handleTouchMove(e);
     this._onTouchEnd = (e) => this._handleTouchEnd(e);
-    this._onPointerDown = (e) => this._handlePenPointerDown(e);
-    this._onPointerMove = (e) => this._handlePenPointerMove(e);
-    this._onPointerUp = (e) => this._handlePenPointerUp(e);
+    this._onPointerDown = (e) => {
+      if (e.pointerType === 'pen') {
+        this._handlePenPointerDown(e);
+      } else if (e.pointerType === 'mouse') {
+        this._handleMouseDown(e);
+      }
+    };
+    this._onPointerMove = (e) => {
+      if (e.pointerType === 'pen') {
+        this._handlePenPointerMove(e);
+      } else if (e.pointerType === 'mouse') {
+        this._handleMouseMove(e);
+      }
+    };
+    this._onPointerUp = (e) => {
+      if (e.pointerType === 'pen') {
+        this._handlePenPointerUp(e);
+      } else if (e.pointerType === 'mouse') {
+        this._handleMouseUp(e);
+      }
+    };
     this._onPointerLeave = (e) => this._handlePenPointerLeave(e);
     this._onPointerLockChange = () => this._handlePointerLockChange();
     this._onBlur = () => this.releaseAllInputs();
@@ -347,9 +342,12 @@ export class StreamInputHandler {
     document.addEventListener('visibilitychange', this._onVisibilityChange);
     document.addEventListener('pointerlockchange', this._onPointerLockChange);
 
-    this.targetEl.addEventListener('mousemove', this._onMouseMove);
-    this.targetEl.addEventListener('mousedown', this._onMouseDown);
-    window.addEventListener('mouseup', this._onMouseUp);
+    this._usePointerEventsForMouse = typeof PointerEvent !== 'undefined';
+    if (!this._usePointerEventsForMouse) {
+      this.targetEl.addEventListener('mousemove', this._onMouseMove);
+      this.targetEl.addEventListener('mousedown', this._onMouseDown);
+      window.addEventListener('mouseup', this._onMouseUp);
+    }
     this.targetEl.addEventListener('contextmenu', this._onContextMenu);
     this.targetEl.addEventListener('wheel', this._onWheel, { passive: false });
     this.targetEl.addEventListener('touchstart', this._onTouchStart, { passive: false });
@@ -388,8 +386,10 @@ export class StreamInputHandler {
     document.removeEventListener('pointerlockchange', this._onPointerLockChange);
 
     if (this.targetEl) {
-      this.targetEl.removeEventListener('mousemove', this._onMouseMove);
-      this.targetEl.removeEventListener('mousedown', this._onMouseDown);
+      if (!this._usePointerEventsForMouse) {
+        this.targetEl.removeEventListener('mousemove', this._onMouseMove);
+        this.targetEl.removeEventListener('mousedown', this._onMouseDown);
+      }
       this.targetEl.removeEventListener('contextmenu', this._onContextMenu);
       this.targetEl.removeEventListener('wheel', this._onWheel);
       this.targetEl.removeEventListener('touchstart', this._onTouchStart);
@@ -402,7 +402,9 @@ export class StreamInputHandler {
     }
     window.removeEventListener('pointerup', this._onPointerUp);
     window.removeEventListener('pointercancel', this._onPointerUp);
-    window.removeEventListener('mouseup', this._onMouseUp);
+    if (!this._usePointerEventsForMouse) {
+      window.removeEventListener('mouseup', this._onMouseUp);
+    }
     window.removeEventListener('gamepadconnected', this._onGamepadConnected);
     window.removeEventListener('gamepaddisconnected', this._onGamepadDisconnected);
 
@@ -486,22 +488,7 @@ export class StreamInputHandler {
     this._cancelActivePen();
     this._releaseAllGamepadInputs();
     this._stopGamepadLoop();
-    this.activeTouchMode = null;
-    this.longPressFired = false;
-    this.singleTouchStart = null;
-    this.lastSingleTouch = null;
-    this.singleTouchMoved = false;
-    this.lastTwoFingerCenter = null;
-    this.twoFingerStartCenter = null;
-    this.twoFingerMoved = false;
-    this.twoFingerPinching = false;
-    this.threeFingerStartCenter = null;
-    this.lastThreeFingerCenter = null;
-    this.threeFingerMoved = false;
-    this.trackpadDragging = false;
-    this.trackpadDragMoved = false;
-    this.threeFingerDragging = false;
-    this.stageLeftHeld = false;
+    this._resetTouchState();
   }
 
   _handlePointerLockChange() {
@@ -514,14 +501,8 @@ export class StreamInputHandler {
     this.onPointerLockChange(this.pointerLocked);
   }
 
-  _isEditableTarget(el) {
-    if (!el || !el.tagName) return false;
-    const tag = el.tagName.toUpperCase();
-    return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || Boolean(el.isContentEditable);
-  }
-
   _handleKeyDown(e) {
-    if (this._isEditableTarget(e.target)) return;
+    if (isEditableElement(e.target)) return;
     if (e.isComposing || e.keyCode === 229) return;
 
     // Moonlight standard client-reserved shortcuts: Ctrl + Alt + Shift + <Key>
@@ -586,7 +567,7 @@ export class StreamInputHandler {
   }
 
   _handleKeyUp(e) {
-    if (this._isEditableTarget(e.target) && !this.pressedVks.size) return;
+    if (isEditableElement(e.target) && !this.pressedVks.size) return;
 
     if (this.releasedForPaste && !e.ctrlKey && !e.metaKey && !e.shiftKey && !e.altKey) {
       this.releasedForPaste = false;
@@ -615,7 +596,7 @@ export class StreamInputHandler {
   }
 
   _handleCompositionEnd(e) {
-    if (this._isEditableTarget(e.target)) return;
+    if (isEditableElement(e.target)) return;
     if (!e.data) return;
     const packets = encodeUtf8TextPackets(e.data);
     for (const pkt of packets) {
@@ -625,7 +606,7 @@ export class StreamInputHandler {
 
   _clientToNormalized(clientX, clientY) {
     if (!this.videoEl) return null;
-    const content = getVideoContentRect(this.videoEl);
+    const content = getVideoContentRect(this.videoEl, this.options.fitMode);
     if (content.width <= 0 || content.height <= 0) return null;
     const normX = Math.max(0, Math.min(1, (clientX - content.left) / content.width));
     const normY = Math.max(0, Math.min(1, (clientY - content.top) / content.height));
@@ -634,7 +615,7 @@ export class StreamInputHandler {
 
   _sendAbsolutePointer(clientX, clientY) {
     if (!this.videoEl) return;
-    const content = getVideoContentRect(this.videoEl);
+    const content = getVideoContentRect(this.videoEl, this.options.fitMode);
     const refW = this.videoEl.videoWidth || this.session.negotiated?.width || Math.round(content.width);
     const refH = this.videoEl.videoHeight || this.session.negotiated?.height || Math.round(content.height);
     if (refW <= 0 || refH <= 0 || content.width <= 0 || content.height <= 0) return;
@@ -705,11 +686,10 @@ export class StreamInputHandler {
     if (e.pointerType !== 'pen') return;
     if (this.isHudElement(e.target)) return;
     e.preventDefault();
-    this.lastTouchTime = performance.now();
     this._clearLongPress();
     this._cancelPendingTap();
     this._releaseStageLeftIfHeld();
-    this.activeTouchMode = null;
+    this.touch.activeMode = null;
     this._cancelAllHostTouches();
     this.activePenPointerId = e.pointerId;
     this.penInProximity = true;
@@ -726,7 +706,6 @@ export class StreamInputHandler {
     if (!isActive && this.isHudElement(e.target)) return;
     if (isActive) {
       e.preventDefault();
-      this.lastTouchTime = performance.now();
       this._sendPenFromPointerEvent(e, TOUCH_EVENT.MOVE);
     } else {
       this.penInProximity = true;
@@ -738,7 +717,6 @@ export class StreamInputHandler {
     if (e.pointerType !== 'pen') return;
     if (this.activePenPointerId !== e.pointerId) return;
     this.activePenPointerId = null;
-    this.lastTouchTime = performance.now();
     try {
       if (this.targetEl?.hasPointerCapture?.(e.pointerId)) {
         this.targetEl.releasePointerCapture(e.pointerId);
@@ -779,8 +757,13 @@ export class StreamInputHandler {
     return btn;
   }
 
+  _isEmulatedTouchMouseEvent(e) {
+    if (e.pointerType && e.pointerType !== 'mouse') return true;
+    return Boolean(e.sourceCapabilities?.firesTouchEvents);
+  }
+
   _handleMouseMove(e) {
-    if (performance.now() - this.lastTouchTime < 500) return;
+    if (this._isEmulatedTouchMouseEvent(e)) return;
     if (this.pointerLocked) {
       const dx = Math.round(e.movementX || 0);
       const dy = Math.round(e.movementY || 0);
@@ -794,7 +777,7 @@ export class StreamInputHandler {
   }
 
   _handleMouseDown(e) {
-    if (performance.now() - this.lastTouchTime < 500) return;
+    if (this._isEmulatedTouchMouseEvent(e)) return;
     if (this.isHudElement(e.target)) return;
     this.onCancelPaste?.();
     if (this.targetEl && document.activeElement !== this.targetEl) {
@@ -815,6 +798,7 @@ export class StreamInputHandler {
   }
 
   _handleMouseUp(e) {
+    if (e.pointerType && e.pointerType !== 'mouse') return;
     const btn = this._mapMouseButton(e.button);
     if (!btn || !this.pressedMouseButtons.has(btn)) return;
 
@@ -894,8 +878,8 @@ export class StreamInputHandler {
 
   _cancelAllHostTouches() {
     this._clearIosVisualLongPress();
-    this.iosLocalPinchActive = false;
-    this.iosThreeFingerActive = false;
+    this.touch.iosLocalPinchActive = false;
+    this.touch.iosThreeFingerActive = false;
     if (this.nativeTouchIds.size > 0) {
       this.nativeTouchIds.clear();
       this.session.sendControlBinary(
@@ -904,6 +888,72 @@ export class StreamInputHandler {
         })
       );
     }
+  }
+
+  _initTwoFingerAnchor(t0, t1, now) {
+    const center = {
+      x: (t0.clientX + t1.clientX) / 2,
+      y: (t0.clientY + t1.clientY) / 2,
+    };
+    const dist = Math.hypot(t0.clientX - t1.clientX, t0.clientY - t1.clientY);
+    this.touch.lastTwoFingerCenter = center;
+    this.touch.twoFingerStartCenter = { ...center };
+    this.touch.twoFingerStartDist = dist;
+    this.touch.lastTwoFingerDist = dist;
+    this.touch.twoFingerStartTime = now;
+    this.touch.twoFingerMoved = false;
+    this.touch.twoFingerPinching = false;
+  }
+
+  _stepTwoFingerMetrics(t0, t1) {
+    const ts = this.touch;
+    const cx = (t0.clientX + t1.clientX) / 2;
+    const cy = (t0.clientY + t1.clientY) / 2;
+    const dist = Math.hypot(t0.clientX - t1.clientX, t0.clientY - t1.clientY);
+    const dx = cx - ts.lastTwoFingerCenter.x;
+    const dy = cy - ts.lastTwoFingerCenter.y;
+    const scaleFactor = ts.lastTwoFingerDist > 10 ? dist / ts.lastTwoFingerDist : 1;
+    const crossedPinchThreshold = Math.abs(dist - ts.twoFingerStartDist) >= 14;
+    ts.lastTwoFingerCenter = { x: cx, y: cy };
+    ts.lastTwoFingerDist = dist;
+    return { cx, cy, dx, dy, scaleFactor, crossedPinchThreshold };
+  }
+
+  _flushTrackpadMove(dxScaled, dyScaled, { markDragMoved = false } = {}) {
+    const ts = this.touch;
+    ts.trackpadMoveRemX += dxScaled;
+    ts.trackpadMoveRemY += dyScaled;
+    const dx = Math.trunc(ts.trackpadMoveRemX);
+    const dy = Math.trunc(ts.trackpadMoveRemY);
+    if (dx !== 0 || dy !== 0) {
+      if (markDragMoved && ts.trackpadDragging) {
+        ts.trackpadDragMoved = true;
+      }
+      ts.trackpadMoveRemX -= dx;
+      ts.trackpadMoveRemY -= dy;
+      this.session.sendMotionBinary(encodeRelMouseMovePacket(dx, dy));
+    }
+  }
+
+  _armLongPressRightClick(expectedMode, { releaseLeftBeforeClick = false } = {}) {
+    this.longPressTimer = setTimeout(() => {
+      this.longPressTimer = null;
+      const ts = this.touch;
+      if (ts.activeMode !== expectedMode || ts.singleTouchMoved || ts.trackpadDragging) {
+        return;
+      }
+      ts.longPressFired = true;
+      if (releaseLeftBeforeClick) {
+        this._releaseStageLeftIfHeld();
+      }
+      if (typeof navigator !== 'undefined' && navigator.vibrate) {
+        try {
+          navigator.vibrate(15);
+        } catch (_) {}
+      }
+      this.session.sendControlBinary(encodeMouseButtonPacket(MOUSE_BUTTON.RIGHT, true));
+      this.session.sendControlBinary(encodeMouseButtonPacket(MOUSE_BUTTON.RIGHT, false));
+    }, 480);
   }
 
   _sendHostTouch(eventType, touch) {
@@ -936,11 +986,12 @@ export class StreamInputHandler {
   }
 
   _handleIosTouchStart(e, touches, now) {
+    const ts = this.touch;
     if (touches.length === 1) {
       const t = touches[0];
-      this.iosLocalPinchActive = false;
-      this.iosThreeFingerActive = false;
-      this.singleTouchStart = { x: t.clientX, y: t.clientY };
+      ts.iosLocalPinchActive = false;
+      ts.iosThreeFingerActive = false;
+      ts.singleTouchStart = { x: t.clientX, y: t.clientY };
       this.onTouchAnchor?.({ x: t.clientX, y: t.clientY });
       this.onTouchFeedback?.({ x: t.clientX, y: t.clientY, kind: 'down' });
       this._clearIosVisualLongPress();
@@ -948,45 +999,32 @@ export class StreamInputHandler {
       const startY = t.clientY;
       this.iosVisualLongPressTimer = setTimeout(() => {
         this.iosVisualLongPressTimer = null;
-        if (this.nativeTouchIds.size === 1 && !this.iosLocalPinchActive) {
+        if (this.nativeTouchIds.size === 1 && !this.touch.iosLocalPinchActive) {
           this.onTouchFeedback?.({ x: startX, y: startY, kind: 'longpress' });
         }
       }, 460);
     } else if (touches.length === 2) {
       this._clearIosVisualLongPress();
-      this.iosThreeFingerActive = false;
-      const center = {
-        x: (touches[0].clientX + touches[1].clientX) / 2,
-        y: (touches[0].clientY + touches[1].clientY) / 2,
-      };
-      const dist = Math.hypot(
-        touches[0].clientX - touches[1].clientX,
-        touches[0].clientY - touches[1].clientY
-      );
-      this.lastTwoFingerCenter = center;
-      this.twoFingerStartCenter = { ...center };
-      this.twoFingerStartDist = dist;
-      this.lastTwoFingerDist = dist;
-      this.twoFingerStartTime = now;
-      this.twoFingerPinching = false;
+      ts.iosThreeFingerActive = false;
+      this._initTwoFingerAnchor(touches[0], touches[1], now);
 
       if (this.getViewportScale() > 1.02) {
         this._cancelAllHostTouches();
-        this.iosLocalPinchActive = true;
+        ts.iosLocalPinchActive = true;
         return;
       }
     } else if (touches.length === 3) {
       this._clearIosVisualLongPress();
-      this.iosThreeFingerActive = true;
-      this.threeFingerMoved = false;
-      this.threeFingerStartTime = now;
-      this.threeFingerStartCenter = {
+      ts.iosThreeFingerActive = true;
+      ts.threeFingerMoved = false;
+      ts.threeFingerStartTime = now;
+      ts.threeFingerStartCenter = {
         x: (touches[0].clientX + touches[1].clientX + touches[2].clientX) / 3,
         y: (touches[0].clientY + touches[1].clientY + touches[2].clientY) / 3,
       };
     }
 
-    if (this.iosLocalPinchActive) return;
+    if (ts.iosLocalPinchActive) return;
 
     for (let i = 0; i < e.changedTouches.length; i++) {
       const t = e.changedTouches[i];
@@ -997,70 +1035,49 @@ export class StreamInputHandler {
   }
 
   _handleIosTouchMove(e, touches) {
-    if (this.iosLocalPinchActive) {
-      if (touches.length === 2 && this.lastTwoFingerCenter && this.onViewportGesture) {
-        const cx = (touches[0].clientX + touches[1].clientX) / 2;
-        const cy = (touches[0].clientY + touches[1].clientY) / 2;
-        const dist = Math.hypot(
-          touches[0].clientX - touches[1].clientX,
-          touches[0].clientY - touches[1].clientY
-        );
-        if (!this.twoFingerPinching && Math.abs(dist - this.twoFingerStartDist) >= 14) {
-          this.twoFingerPinching = true;
+    const ts = this.touch;
+    if (ts.iosLocalPinchActive) {
+      if (touches.length === 2 && ts.lastTwoFingerCenter && this.onViewportGesture) {
+        const m = this._stepTwoFingerMetrics(touches[0], touches[1]);
+        if (!ts.twoFingerPinching && m.crossedPinchThreshold) {
+          ts.twoFingerPinching = true;
         }
-        const dx = cx - this.lastTwoFingerCenter.x;
-        const dy = cy - this.lastTwoFingerCenter.y;
-        const scaleFactor = this.lastTwoFingerDist > 10 ? dist / this.lastTwoFingerDist : 1;
-        this.lastTwoFingerCenter = { x: cx, y: cy };
-        this.lastTwoFingerDist = dist;
         this.onViewportGesture({
-          scaleFactor: this.twoFingerPinching ? scaleFactor : 1,
-          panDx: dx,
-          panDy: dy,
-          cx,
-          cy,
+          scaleFactor: ts.twoFingerPinching ? m.scaleFactor : 1,
+          panDx: m.dx,
+          panDy: m.dy,
+          cx: m.cx,
+          cy: m.cy,
         });
       }
       return;
     }
 
-    if (touches.length === 1 && this.singleTouchStart) {
+    if (touches.length === 1 && ts.singleTouchStart) {
       const t = touches[0];
-      if (Math.hypot(t.clientX - this.singleTouchStart.x, t.clientY - this.singleTouchStart.y) >= 7) {
+      if (Math.hypot(t.clientX - ts.singleTouchStart.x, t.clientY - ts.singleTouchStart.y) >= 7) {
         this._clearIosVisualLongPress();
       }
-    } else if (touches.length === 2 && this.lastTwoFingerCenter && this.onViewportGesture) {
-      const cx = (touches[0].clientX + touches[1].clientX) / 2;
-      const cy = (touches[0].clientY + touches[1].clientY) / 2;
-      const dist = Math.hypot(
-        touches[0].clientX - touches[1].clientX,
-        touches[0].clientY - touches[1].clientY
-      );
-      if (Math.abs(dist - this.twoFingerStartDist) >= 14) {
+    } else if (touches.length === 2 && ts.lastTwoFingerCenter && this.onViewportGesture) {
+      const m = this._stepTwoFingerMetrics(touches[0], touches[1]);
+      if (m.crossedPinchThreshold) {
         this._cancelAllHostTouches();
-        this.iosLocalPinchActive = true;
-        this.twoFingerPinching = true;
-        const dx = cx - this.lastTwoFingerCenter.x;
-        const dy = cy - this.lastTwoFingerCenter.y;
-        const scaleFactor = this.lastTwoFingerDist > 10 ? dist / this.lastTwoFingerDist : 1;
-        this.lastTwoFingerCenter = { x: cx, y: cy };
-        this.lastTwoFingerDist = dist;
+        ts.iosLocalPinchActive = true;
+        ts.twoFingerPinching = true;
         this.onViewportGesture({
-          scaleFactor,
-          panDx: dx,
-          panDy: dy,
-          cx,
-          cy,
+          scaleFactor: m.scaleFactor,
+          panDx: m.dx,
+          panDy: m.dy,
+          cx: m.cx,
+          cy: m.cy,
         });
         return;
       }
-      this.lastTwoFingerCenter = { x: cx, y: cy };
-      this.lastTwoFingerDist = dist;
-    } else if (touches.length === 3 && this.threeFingerStartCenter) {
+    } else if (touches.length === 3 && ts.threeFingerStartCenter) {
       const cx = (touches[0].clientX + touches[1].clientX + touches[2].clientX) / 3;
       const cy = (touches[0].clientY + touches[1].clientY + touches[2].clientY) / 3;
-      if (Math.hypot(cx - this.threeFingerStartCenter.x, cy - this.threeFingerStartCenter.y) >= 18) {
-        this.threeFingerMoved = true;
+      if (Math.hypot(cx - ts.threeFingerStartCenter.x, cy - ts.threeFingerStartCenter.y) >= 18) {
+        ts.threeFingerMoved = true;
       }
     }
 
@@ -1072,26 +1089,24 @@ export class StreamInputHandler {
   }
 
   _handleIosTouchEnd(e, touches, now) {
+    const ts = this.touch;
     this._clearIosVisualLongPress();
     const isCancel = e.type === 'touchcancel';
-    if (this.iosLocalPinchActive) {
+    if (ts.iosLocalPinchActive) {
       if (touches.length === 0 || isCancel) {
-        this.iosLocalPinchActive = false;
-        this.twoFingerPinching = false;
-        this.lastTwoFingerCenter = null;
-        this.twoFingerStartCenter = null;
+        this._resetTouchState();
       }
       return;
     }
 
     if (
       !isCancel &&
-      this.iosThreeFingerActive &&
-      !this.threeFingerMoved &&
-      now - this.threeFingerStartTime <= 380 &&
+      ts.iosThreeFingerActive &&
+      !ts.threeFingerMoved &&
+      now - ts.threeFingerStartTime <= 380 &&
       touches.length < 3
     ) {
-      const anchor = this.threeFingerStartCenter ? { ...this.threeFingerStartCenter } : null;
+      const anchor = ts.threeFingerStartCenter ? { ...ts.threeFingerStartCenter } : null;
       this._cancelAllHostTouches();
       this.onShortcut?.('soft_keyboard', anchor);
       return;
@@ -1109,17 +1124,13 @@ export class StreamInputHandler {
       if (this.nativeTouchIds.size > 0) {
         this._cancelAllHostTouches();
       }
-      this.iosThreeFingerActive = false;
-      this.singleTouchStart = null;
-      this.lastTwoFingerCenter = null;
-      this.twoFingerStartCenter = null;
-      this.threeFingerStartCenter = null;
+      this._resetTouchState();
     }
   }
 
   _releaseStageLeftIfHeld() {
-    if (this.stageLeftHeld) {
-      this.stageLeftHeld = false;
+    if (this.touch.stageLeftHeld) {
+      this.touch.stageLeftHeld = false;
       this.pressedMouseButtons.delete(MOUSE_BUTTON.LEFT);
       this.session.sendControlBinary(encodeMouseButtonPacket(MOUSE_BUTTON.LEFT, false));
     }
@@ -1130,9 +1141,9 @@ export class StreamInputHandler {
     if (this.activePenPointerId !== null) return;
     e.preventDefault();
     const now = performance.now();
-    this.lastTouchTime = now;
     this._clearLongPress();
-    this.longPressFired = false;
+    const ts = this.touch;
+    ts.longPressFired = false;
 
     const touches = this._getStageTouches(e);
     if (this.options.touchMode === 'ios') {
@@ -1143,13 +1154,13 @@ export class StreamInputHandler {
       const t = touches[0];
       this.onTouchAnchor?.({ x: t.clientX, y: t.clientY });
       if (this.options.touchMode === 'trackpad') {
-        this.activeTouchMode = 'trackpad';
-        this.lastSingleTouch = { x: t.clientX, y: t.clientY };
-        this.singleTouchStart = { x: t.clientX, y: t.clientY };
-        this.singleTouchStartTime = now;
-        this.singleTouchMoved = false;
-        this.trackpadMoveRemX = 0;
-        this.trackpadMoveRemY = 0;
+        ts.activeMode = 'trackpad';
+        ts.lastSingleTouch = { x: t.clientX, y: t.clientY };
+        ts.singleTouchStart = { x: t.clientX, y: t.clientY };
+        ts.singleTouchStartTime = now;
+        ts.singleTouchMoved = false;
+        ts.trackpadMoveRemX = 0;
+        ts.trackpadMoveRemY = 0;
 
         // Double-tap-and-hold: cancel deferred Tap 1 click so macOS receives a pure clicks=1
         // LeftMouseDown + LeftMouseDragged (required for macOS window border resizing).
@@ -1159,92 +1170,52 @@ export class StreamInputHandler {
           Math.hypot(t.clientX - this.pendingTapPos.x, t.clientY - this.pendingTapPos.y) <= 44
         ) {
           this._cancelPendingTap();
-          this.trackpadDragging = true;
-          this.trackpadDragMoved = false;
-          this.stageLeftHeld = true;
+          ts.trackpadDragging = true;
+          ts.trackpadDragMoved = false;
+          ts.stageLeftHeld = true;
           this.pressedMouseButtons.add(MOUSE_BUTTON.LEFT);
           this.session.sendControlBinary(encodeMouseButtonPacket(MOUSE_BUTTON.LEFT, true));
         } else {
           if (this.pendingTapTimer) {
             this._flushPendingTap();
           }
-          this.trackpadDragging = false;
-          this.trackpadDragMoved = false;
-          // Long-press right-click (VoidLink style, 480ms without moving)
-          this.longPressTimer = setTimeout(() => {
-            this.longPressTimer = null;
-            if (this.activeTouchMode === 'trackpad' && !this.singleTouchMoved && !this.trackpadDragging) {
-              this.longPressFired = true;
-              if (typeof navigator !== 'undefined' && navigator.vibrate) {
-                try {
-                  navigator.vibrate(15);
-                } catch (_) {}
-              }
-              this.session.sendControlBinary(encodeMouseButtonPacket(MOUSE_BUTTON.RIGHT, true));
-              this.session.sendControlBinary(encodeMouseButtonPacket(MOUSE_BUTTON.RIGHT, false));
-            }
-          }, 480);
+          ts.trackpadDragging = false;
+          ts.trackpadDragMoved = false;
+          this._armLongPressRightClick('trackpad');
         }
       } else {
-        this.activeTouchMode = 'pointer';
-        this.singleTouchStart = { x: t.clientX, y: t.clientY };
-        this.singleTouchMoved = false;
+        ts.activeMode = 'pointer';
+        ts.singleTouchStart = { x: t.clientX, y: t.clientY };
+        ts.singleTouchMoved = false;
         this._sendAbsolutePointer(t.clientX, t.clientY);
-        this.stageLeftHeld = true;
+        ts.stageLeftHeld = true;
         this.pressedMouseButtons.add(MOUSE_BUTTON.LEFT);
         this.session.sendControlBinary(encodeMouseButtonPacket(MOUSE_BUTTON.LEFT, true));
-        this.longPressTimer = setTimeout(() => {
-          this.longPressTimer = null;
-          if (this.activeTouchMode === 'pointer' && !this.singleTouchMoved) {
-            this.longPressFired = true;
-            this._releaseStageLeftIfHeld();
-            if (typeof navigator !== 'undefined' && navigator.vibrate) {
-              try {
-                navigator.vibrate(15);
-              } catch (_) {}
-            }
-            this.session.sendControlBinary(encodeMouseButtonPacket(MOUSE_BUTTON.RIGHT, true));
-            this.session.sendControlBinary(encodeMouseButtonPacket(MOUSE_BUTTON.RIGHT, false));
-          }
-        }, 480);
+        this._armLongPressRightClick('pointer', { releaseLeftBeforeClick: true });
       }
     } else if (touches.length === 2) {
       this._cancelPendingTap();
       this._releaseStageLeftIfHeld();
-      this.trackpadDragging = false;
-      this.activeTouchMode = 'two_finger';
-      this.lastSingleTouch = null;
-      const center = {
-        x: (touches[0].clientX + touches[1].clientX) / 2,
-        y: (touches[0].clientY + touches[1].clientY) / 2,
-      };
-      const dist = Math.hypot(
-        touches[0].clientX - touches[1].clientX,
-        touches[0].clientY - touches[1].clientY
-      );
-      this.lastTwoFingerCenter = center;
-      this.twoFingerStartCenter = { ...center };
-      this.twoFingerStartDist = dist;
-      this.lastTwoFingerDist = dist;
-      this.twoFingerStartTime = now;
-      this.twoFingerMoved = false;
-      this.twoFingerPinching = false;
+      ts.trackpadDragging = false;
+      ts.activeMode = 'two_finger';
+      ts.lastSingleTouch = null;
+      this._initTwoFingerAnchor(touches[0], touches[1], now);
     } else if (touches.length === 3 && this.options.touchMode === 'trackpad') {
       this._cancelPendingTap();
       this._releaseStageLeftIfHeld();
-      this.trackpadDragging = false;
-      this.threeFingerDragging = false;
-      this.activeTouchMode = 'three_finger';
+      ts.trackpadDragging = false;
+      ts.threeFingerDragging = false;
+      ts.activeMode = 'three_finger';
       const center = {
         x: (touches[0].clientX + touches[1].clientX + touches[2].clientX) / 3,
         y: (touches[0].clientY + touches[1].clientY + touches[2].clientY) / 3,
       };
-      this.threeFingerStartCenter = center;
-      this.lastThreeFingerCenter = { ...center };
-      this.threeFingerStartTime = now;
-      this.threeFingerMoved = false;
-      this.trackpadMoveRemX = 0;
-      this.trackpadMoveRemY = 0;
+      ts.threeFingerStartCenter = center;
+      ts.lastThreeFingerCenter = { ...center };
+      ts.threeFingerStartTime = now;
+      ts.threeFingerMoved = false;
+      ts.trackpadMoveRemX = 0;
+      ts.trackpadMoveRemY = 0;
     }
   }
 
@@ -1252,89 +1223,68 @@ export class StreamInputHandler {
     if (this.isHudElement(e.target)) return;
     if (this.activePenPointerId !== null) return;
     e.preventDefault();
-    this.lastTouchTime = performance.now();
     const touches = this._getStageTouches(e);
     if (this.options.touchMode === 'ios') {
       this._handleIosTouchMove(e, touches);
       return;
     }
 
-    if (this.activeTouchMode === 'trackpad' && touches.length === 1 && this.lastSingleTouch) {
+    const ts = this.touch;
+    if (ts.activeMode === 'trackpad' && touches.length === 1 && ts.lastSingleTouch) {
       const t = touches[0];
       const sens = this.options.trackpadSensitivity || 1.5;
-      this.trackpadMoveRemX += (t.clientX - this.lastSingleTouch.x) * sens;
-      this.trackpadMoveRemY += (t.clientY - this.lastSingleTouch.y) * sens;
-      this.lastSingleTouch = { x: t.clientX, y: t.clientY };
+      const moveX = (t.clientX - ts.lastSingleTouch.x) * sens;
+      const moveY = (t.clientY - ts.lastSingleTouch.y) * sens;
+      ts.lastSingleTouch = { x: t.clientX, y: t.clientY };
 
       if (
-        this.singleTouchStart &&
-        Math.hypot(t.clientX - this.singleTouchStart.x, t.clientY - this.singleTouchStart.y) >= 8
+        ts.singleTouchStart &&
+        Math.hypot(t.clientX - ts.singleTouchStart.x, t.clientY - ts.singleTouchStart.y) >= 8
       ) {
-        this.singleTouchMoved = true;
+        ts.singleTouchMoved = true;
         this._clearLongPress();
       }
 
-      if (this.longPressFired) return;
-
-      const dx = Math.trunc(this.trackpadMoveRemX);
-      const dy = Math.trunc(this.trackpadMoveRemY);
-      if (dx !== 0 || dy !== 0) {
-        if (this.trackpadDragging) {
-          this.trackpadDragMoved = true;
-        }
-        this.trackpadMoveRemX -= dx;
-        this.trackpadMoveRemY -= dy;
-        this.session.sendMotionBinary(encodeRelMouseMovePacket(dx, dy));
-      }
-    } else if (this.activeTouchMode === 'pointer' && touches.length === 1) {
+      if (ts.longPressFired) return;
+      this._flushTrackpadMove(moveX, moveY, { markDragMoved: true });
+    } else if (ts.activeMode === 'pointer' && touches.length === 1) {
       const t = touches[0];
       if (
-        this.singleTouchStart &&
-        Math.hypot(t.clientX - this.singleTouchStart.x, t.clientY - this.singleTouchStart.y) >= 8
+        ts.singleTouchStart &&
+        Math.hypot(t.clientX - ts.singleTouchStart.x, t.clientY - ts.singleTouchStart.y) >= 8
       ) {
-        this.singleTouchMoved = true;
+        ts.singleTouchMoved = true;
         this._clearLongPress();
       }
-      if (!this.longPressFired) {
+      if (!ts.longPressFired) {
         this._sendAbsolutePointer(t.clientX, t.clientY);
       }
-    } else if (this.activeTouchMode === 'two_finger' && touches.length === 2 && this.lastTwoFingerCenter) {
-      const cx = (touches[0].clientX + touches[1].clientX) / 2;
-      const cy = (touches[0].clientY + touches[1].clientY) / 2;
-      const dist = Math.hypot(
-        touches[0].clientX - touches[1].clientX,
-        touches[0].clientY - touches[1].clientY
-      );
+    } else if (ts.activeMode === 'two_finger' && touches.length === 2 && ts.lastTwoFingerCenter) {
+      const m = this._stepTwoFingerMetrics(touches[0], touches[1]);
       if (
-        this.twoFingerStartCenter &&
-        Math.hypot(cx - this.twoFingerStartCenter.x, cy - this.twoFingerStartCenter.y) >= 10
+        ts.twoFingerStartCenter &&
+        Math.hypot(m.cx - ts.twoFingerStartCenter.x, m.cy - ts.twoFingerStartCenter.y) >= 10
       ) {
-        this.twoFingerMoved = true;
+        ts.twoFingerMoved = true;
       }
-      if (!this.twoFingerPinching && Math.abs(dist - this.twoFingerStartDist) >= 14) {
-        this.twoFingerPinching = true;
-        this.twoFingerMoved = true;
+      if (!ts.twoFingerPinching && m.crossedPinchThreshold) {
+        ts.twoFingerPinching = true;
+        ts.twoFingerMoved = true;
       }
-
-      const dy = cy - this.lastTwoFingerCenter.y;
-      const dx = cx - this.lastTwoFingerCenter.x;
-      const scaleFactor = this.lastTwoFingerDist > 10 ? dist / this.lastTwoFingerDist : 1;
-      this.lastTwoFingerCenter = { x: cx, y: cy };
-      this.lastTwoFingerDist = dist;
 
       const isZoomed = this.getViewportScale() > 1.02;
-      if ((this.twoFingerPinching || isZoomed) && this.onViewportGesture) {
+      if ((ts.twoFingerPinching || isZoomed) && this.onViewportGesture) {
         this.onViewportGesture({
-          scaleFactor: this.twoFingerPinching ? scaleFactor : 1,
-          panDx: dx,
-          panDy: dy,
-          cx,
-          cy,
+          scaleFactor: ts.twoFingerPinching ? m.scaleFactor : 1,
+          panDx: m.dx,
+          panDy: m.dy,
+          cx: m.cx,
+          cy: m.cy,
         });
-      } else if (this.twoFingerMoved) {
+      } else if (ts.twoFingerMoved) {
         const scrollSign = this.options.reverseScroll ? -1 : 1;
-        const vAmt = Math.round(dy * (WHEEL_DELTA / 40) * scrollSign);
-        const hAmt = Math.round(-dx * (WHEEL_DELTA / 40) * scrollSign);
+        const vAmt = Math.round(m.dy * (WHEEL_DELTA / 40) * scrollSign);
+        const hAmt = Math.round(-m.dx * (WHEEL_DELTA / 40) * scrollSign);
         if (vAmt !== 0) {
           this.session.sendControlBinary(encodeScrollPacket(vAmt));
         }
@@ -1342,30 +1292,27 @@ export class StreamInputHandler {
           this.session.sendControlBinary(encodeHScrollPacket(hAmt));
         }
       }
-    } else if (this.activeTouchMode === 'three_finger' && touches.length === 3 && this.threeFingerStartCenter && this.lastThreeFingerCenter) {
+    } else if (
+      ts.activeMode === 'three_finger' &&
+      touches.length === 3 &&
+      ts.threeFingerStartCenter &&
+      ts.lastThreeFingerCenter
+    ) {
       const cx = (touches[0].clientX + touches[1].clientX + touches[2].clientX) / 3;
       const cy = (touches[0].clientY + touches[1].clientY + touches[2].clientY) / 3;
-      if (!this.threeFingerMoved && Math.hypot(cx - this.threeFingerStartCenter.x, cy - this.threeFingerStartCenter.y) >= 18) {
-        this.threeFingerMoved = true;
-        this.threeFingerDragging = true;
-        this.stageLeftHeld = true;
+      if (!ts.threeFingerMoved && Math.hypot(cx - ts.threeFingerStartCenter.x, cy - ts.threeFingerStartCenter.y) >= 18) {
+        ts.threeFingerMoved = true;
+        ts.threeFingerDragging = true;
+        ts.stageLeftHeld = true;
         this.pressedMouseButtons.add(MOUSE_BUTTON.LEFT);
         this.session.sendControlBinary(encodeMouseButtonPacket(MOUSE_BUTTON.LEFT, true));
       }
       const sens = this.options.trackpadSensitivity || 1.5;
-      const moveX = (cx - this.lastThreeFingerCenter.x) * sens;
-      const moveY = (cy - this.lastThreeFingerCenter.y) * sens;
-      this.lastThreeFingerCenter = { x: cx, y: cy };
-      if (this.threeFingerDragging) {
-        this.trackpadMoveRemX += moveX;
-        this.trackpadMoveRemY += moveY;
-        const dx = Math.trunc(this.trackpadMoveRemX);
-        const dy = Math.trunc(this.trackpadMoveRemY);
-        if (dx !== 0 || dy !== 0) {
-          this.trackpadMoveRemX -= dx;
-          this.trackpadMoveRemY -= dy;
-          this.session.sendMotionBinary(encodeRelMouseMovePacket(dx, dy));
-        }
+      const moveX = (cx - ts.lastThreeFingerCenter.x) * sens;
+      const moveY = (cy - ts.lastThreeFingerCenter.y) * sens;
+      ts.lastThreeFingerCenter = { x: cx, y: cy };
+      if (ts.threeFingerDragging) {
+        this._flushTrackpadMove(moveX, moveY);
       }
     }
   }
@@ -1375,7 +1322,6 @@ export class StreamInputHandler {
     if (this.activePenPointerId !== null) return;
     e.preventDefault();
     const now = performance.now();
-    this.lastTouchTime = now;
     this._clearLongPress();
 
     const touches = this._getStageTouches(e);
@@ -1385,22 +1331,19 @@ export class StreamInputHandler {
     }
     const isCancel = e.type === 'touchcancel';
     if (touches.length === 0 || isCancel) {
+      const ts = this.touch;
       let emitSecondDoubleClick = false;
       if (isCancel) {
         this._cancelPendingTap();
-        this.trackpadDragging = false;
-        this.trackpadDragMoved = false;
-      } else if (this.activeTouchMode === 'trackpad') {
-        if (this.trackpadDragging) {
-          if (!this.trackpadDragMoved && now - this.singleTouchStartTime <= 280) {
+      } else if (ts.activeMode === 'trackpad') {
+        if (ts.trackpadDragging) {
+          if (!ts.trackpadDragMoved && now - ts.singleTouchStartTime <= 280) {
             emitSecondDoubleClick = true;
           }
-          this.trackpadDragging = false;
-          this.trackpadDragMoved = false;
-        } else if (!this.longPressFired && !this.singleTouchMoved && now - this.singleTouchStartTime <= 280) {
+        } else if (!ts.longPressFired && !ts.singleTouchMoved && now - ts.singleTouchStartTime <= 280) {
           // Defer Tap 1 click briefly so double-tap-and-hold converts cleanly into a clicks=1 drag
           this._cancelPendingTap();
-          this.pendingTapPos = this.singleTouchStart ? { ...this.singleTouchStart } : null;
+          this.pendingTapPos = ts.singleTouchStart ? { ...ts.singleTouchStart } : null;
           this.pendingTapTimer = setTimeout(() => {
             this.pendingTapTimer = null;
             this.pendingTapPos = null;
@@ -1409,22 +1352,22 @@ export class StreamInputHandler {
           }, 220);
         }
       } else if (
-        this.activeTouchMode === 'two_finger' &&
-        !this.twoFingerMoved &&
-        !this.twoFingerPinching &&
-        now - this.twoFingerStartTime <= 280
+        ts.activeMode === 'two_finger' &&
+        !ts.twoFingerMoved &&
+        !ts.twoFingerPinching &&
+        now - ts.twoFingerStartTime <= 280
       ) {
         // Two-finger tap -> Right click
         this.session.sendControlBinary(encodeMouseButtonPacket(MOUSE_BUTTON.RIGHT, true));
         this.session.sendControlBinary(encodeMouseButtonPacket(MOUSE_BUTTON.RIGHT, false));
       } else if (
-        this.activeTouchMode === 'three_finger' &&
-        !this.threeFingerMoved &&
-        !this.threeFingerDragging &&
-        now - this.threeFingerStartTime <= 400
+        ts.activeMode === 'three_finger' &&
+        !ts.threeFingerMoved &&
+        !ts.threeFingerDragging &&
+        now - ts.threeFingerStartTime <= 400
       ) {
         // Three-finger tap in trackpad mode -> summon/dismiss native soft keyboard anchored at touch point
-        this.onShortcut?.('soft_keyboard', this.threeFingerStartCenter ? { ...this.threeFingerStartCenter } : null);
+        this.onShortcut?.('soft_keyboard', ts.threeFingerStartCenter ? { ...ts.threeFingerStartCenter } : null);
       }
 
       this._releaseStageLeftIfHeld();
@@ -1433,21 +1376,7 @@ export class StreamInputHandler {
         this.session.sendControlBinary(encodeMouseButtonPacket(MOUSE_BUTTON.LEFT, true));
         this.session.sendControlBinary(encodeMouseButtonPacket(MOUSE_BUTTON.LEFT, false));
       }
-      this.activeTouchMode = null;
-      this.lastTwoFingerCenter = null;
-      this.twoFingerStartCenter = null;
-      this.twoFingerStartDist = 0;
-      this.lastTwoFingerDist = 0;
-      this.twoFingerPinching = false;
-      this.threeFingerStartCenter = null;
-      this.lastThreeFingerCenter = null;
-      this.threeFingerDragging = false;
-      this.lastSingleTouch = null;
-      this.singleTouchStart = null;
-      this.singleTouchMoved = false;
-      this.twoFingerMoved = false;
-      this.threeFingerMoved = false;
-      this.longPressFired = false;
+      this._resetTouchState();
     }
   }
 

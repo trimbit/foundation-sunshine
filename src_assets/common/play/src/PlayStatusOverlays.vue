@@ -155,8 +155,6 @@ defineExpose({
   z-index: var(--play-z-reconnect);
   pointer-events: auto;
   background: var(--play-surface-backdrop);
-  backdrop-filter: var(--play-blur-subtle);
-  -webkit-backdrop-filter: var(--play-blur-subtle);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -195,8 +193,6 @@ defineExpose({
   align-items: center;
   justify-content: center;
   background: var(--play-surface-backdrop);
-  backdrop-filter: var(--play-blur-subtle);
-  -webkit-backdrop-filter: var(--play-blur-subtle);
   pointer-events: none;
 }
 
@@ -233,8 +229,6 @@ defineExpose({
   border-radius: var(--play-radius-panel);
   background: var(--play-surface-drawer);
   border: 1px solid var(--play-border-strong);
-  backdrop-filter: var(--play-blur-subtle);
-  -webkit-backdrop-filter: var(--play-blur-subtle);
   color: var(--play-text);
   box-shadow: var(--play-shadow-drawer);
   cursor: default !important;

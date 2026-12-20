@@ -111,12 +111,74 @@ function compileShader(gl, type, source) {
   return shader;
 }
 
+/**
+ * Compute the rendered video content rectangle inside an element box for a given object-fit mode.
+ * Single source of truth shared by WebGlVideoRenderer, StreamInputHandler, and WebRtcStreamSession.
+ */
+export function computeVideoContentRect(elementWidth, elementHeight, videoWidth, videoHeight, fitMode = 'contain') {
+  const ew = Number(elementWidth) || 0;
+  const eh = Number(elementHeight) || 0;
+  const vw = Number(videoWidth) || 0;
+  const vh = Number(videoHeight) || 0;
+  if (ew <= 0 || eh <= 0) {
+    return { offsetX: 0, offsetY: 0, width: ew, height: eh };
+  }
+  const normalizedFit = fitMode === 'cover' || fitMode === 'fill' ? fitMode : 'contain';
+  if (vw <= 0 || vh <= 0 || normalizedFit === 'fill') {
+    return { offsetX: 0, offsetY: 0, width: ew, height: eh };
+  }
+
+  const videoAspect = vw / vh;
+  const elemAspect = ew / eh;
+  let contentW = ew;
+  let contentH = eh;
+  let offsetX = 0;
+  let offsetY = 0;
+
+  if (normalizedFit === 'cover') {
+    if (elemAspect > videoAspect) {
+      contentH = ew / videoAspect;
+      offsetY = (eh - contentH) / 2;
+    } else if (elemAspect < videoAspect) {
+      contentW = eh * videoAspect;
+      offsetX = (ew - contentW) / 2;
+    }
+  } else if (elemAspect > videoAspect) {
+    contentW = eh * videoAspect;
+    offsetX = (ew - contentW) / 2;
+  } else if (elemAspect < videoAspect) {
+    contentH = ew / videoAspect;
+    offsetY = (eh - contentH) / 2;
+  }
+
+  return { offsetX, offsetY, width: contentW, height: contentH };
+}
+
+/**
+ * Returns true when the negotiated video profile requires native <video> presentation
+ * because WebGL2's 8-bit RGBA/UNSIGNED_BYTE SDR pipeline would truncate 10-bit depth,
+ * BT.2020 gamut, or HDR (PQ/HLG) transfer curves.
+ */
+export function shouldBypassWebGlForVideoProfile(profile) {
+  if (!profile || typeof profile !== 'object') return false;
+  const bitDepth = Number(profile.bitDepth);
+  const colorSpace = typeof profile.colorSpace === 'string' ? profile.colorSpace.toLowerCase() : '';
+  const hdrMode = typeof profile.hdrMode === 'string' ? profile.hdrMode.toLowerCase() : '';
+  return (
+    (hdrMode !== '' && hdrMode !== 'sdr') ||
+    bitDepth >= 10 ||
+    colorSpace === 'bt2020' ||
+    colorSpace === 'rec2020'
+  );
+}
+
 export class WebGlVideoRenderer {
-  constructor({ videoEl, canvasEl, sharpness = 0.35, fitMode = 'contain', onFallback }) {
+  constructor({ videoEl, canvasEl, sharpness = 0.35, fitMode = 'contain', colorSpace = 'bt709', onFallback }) {
     this.videoEl = videoEl;
     this.canvasEl = canvasEl;
     this.sharpness = Number(sharpness) || 0;
     this.fitMode = fitMode === 'cover' || fitMode === 'fill' ? fitMode : 'contain';
+    this.colorSpace = colorSpace === 'p3' ? 'p3' : 'bt709';
     this.onFallback = onFallback || (() => {});
 
     this.gl = null;
@@ -238,6 +300,7 @@ export class WebGlVideoRenderer {
     }
 
     this.gl = gl;
+    this._applyColorSpace(gl);
     this.contextLost = false;
     this.consecutiveRenderErrors = 0;
     this.layoutDirty = true;
@@ -271,6 +334,7 @@ export class WebGlVideoRenderer {
         this.onFallback('WebGL2 context restore failed');
         return;
       }
+      this._applyColorSpace(this.gl);
       this.contextLost = false;
       this.consecutiveRenderErrors = 0;
       this.layoutDirty = true;
@@ -280,15 +344,6 @@ export class WebGlVideoRenderer {
     };
     this.canvasEl.addEventListener('webglcontextlost', this.contextLostHandler);
     this.canvasEl.addEventListener('webglcontextrestored', this.contextRestoredHandler);
-
-    this.windowResizeHandler = () => {
-      this.layoutDirty = true;
-      this.syncSize(true);
-      this.renderOnce();
-    };
-    if (typeof window !== 'undefined') {
-      window.addEventListener('resize', this.windowResizeHandler);
-    }
 
     this.videoResizeHandler = () => {
       this.layoutDirty = true;
@@ -304,12 +359,42 @@ export class WebGlVideoRenderer {
         this.renderOnce();
       });
       this.resizeObserver.observe(this.videoEl);
+    } else if (typeof window !== 'undefined') {
+      this.windowResizeHandler = () => {
+        this.layoutDirty = true;
+        this.syncSize(true);
+        this.renderOnce();
+      };
+      window.addEventListener('resize', this.windowResizeHandler);
     }
 
     this.running = true;
     this.syncSize(true);
     this._scheduleNextFrame();
     return true;
+  }
+
+  _applyColorSpace(gl) {
+    if (!gl) return;
+    const glCs = this.colorSpace === 'p3' ? 'display-p3' : 'srgb';
+    try {
+      if ('drawingBufferColorSpace' in gl) {
+        gl.drawingBufferColorSpace = glCs;
+      }
+      if ('unpackColorSpace' in gl) {
+        gl.unpackColorSpace = glCs;
+      }
+    } catch {
+      // Browser does not support requested WebGL2 color space; keep default sRGB.
+    }
+  }
+
+  setColorSpace(colorSpace) {
+    const next = colorSpace === 'p3' ? 'p3' : 'bt709';
+    if (this.colorSpace === next) return;
+    this.colorSpace = next;
+    this._applyColorSpace(this.gl);
+    this.renderOnce();
   }
 
   setSharpness(sharpness) {
@@ -345,30 +430,13 @@ export class WebGlVideoRenderer {
     const rect = this.videoEl.getBoundingClientRect();
     if (!rect.width || !rect.height) return;
 
-    let contentW = rect.width;
-    let contentH = rect.height;
-    let offsetX = 0;
-    let offsetY = 0;
-
-    if (vw > 0 && vh > 0 && this.fitMode !== 'fill') {
-      const videoAspect = vw / vh;
-      const elemAspect = rect.width / rect.height;
-      if (this.fitMode === 'cover') {
-        if (elemAspect > videoAspect) {
-          contentH = rect.width / videoAspect;
-          offsetY = (rect.height - contentH) / 2;
-        } else if (elemAspect < videoAspect) {
-          contentW = rect.height * videoAspect;
-          offsetX = (rect.width - contentW) / 2;
-        }
-      } else if (elemAspect > videoAspect) {
-        contentW = rect.height * videoAspect;
-        offsetX = (rect.width - contentW) / 2;
-      } else if (elemAspect < videoAspect) {
-        contentH = rect.width / videoAspect;
-        offsetY = (rect.height - contentH) / 2;
-      }
-    }
+    const { offsetX, offsetY, width: contentW, height: contentH } = computeVideoContentRect(
+      rect.width,
+      rect.height,
+      vw,
+      vh,
+      this.fitMode
+    );
 
     const parentRect = this.canvasEl.offsetParent?.getBoundingClientRect() || { left: 0, top: 0 };
     const cssLeft = `${rect.left - parentRect.left + offsetX}px`;

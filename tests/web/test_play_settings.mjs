@@ -9,8 +9,15 @@ import {
   HUD_DOCK_EDGES,
   HUD_POS_STORAGE_KEY,
   PLAY_SETTINGS_STORAGE_KEY,
+  SCALE_MAX,
+  SCALE_MIN,
+  SHARPNESS_MAX,
+  SHARPNESS_MIN,
+  TOUCH_MODES,
+  TRACKPAD_SENS_MAX,
+  TRACKPAD_SENS_MIN,
   applyScenePresetToForm,
-  applyServerCapabilitiesToForm,
+  selectedAppId,
   applySessionStats,
   buildConnectOptions,
   buildStreamingViewportContent,
@@ -27,6 +34,7 @@ import {
   createInitialStats,
   createScenePresetFromForm,
   deleteCustomScenePreset,
+  deriveEffectivePlayOptions,
   exportFullPlayBackup,
   formatScaleLabel,
   getViewportOrientation,
@@ -205,27 +213,13 @@ test('snapScaleOption and formatScaleLabel handle preset tolerance and custom sc
   assert.equal(formatScaleLabel(0), '1.0×');
 });
 
-test('applyServerCapabilitiesToForm disables unsupported options and reconciles codec & appid', () => {
-  const form = createDefaultPlayForm();
-  form.enableMic = true;
-  form.enableClipboard = true;
-  form.forceRelay = true;
-  form.codec = 'hevc';
-  form.appid = 999;
-
-  applyServerCapabilitiesToForm(form, {
-    micEnabled: false,
-    clipboardEnabled: false,
-    hasTurnRelay: false,
-    codecs: ['h264'],
-    apps: [{ index: 1, name: 'Desktop' }, { index: 2, name: 'Steam' }],
-  });
-
-  assert.equal(form.enableMic, false);
-  assert.equal(form.enableClipboard, false);
-  assert.equal(form.forceRelay, false);
-  assert.equal(form.codec, 'auto');
-  assert.equal(form.appid, 1);
+test('application preferences survive reordering and still accept legacy indexes', () => {
+  const apps = [{ id: 91, index: 0 }, { id: 87, index: 1 }];
+  assert.equal(selectedAppId(apps, 1), 87);
+  const reordered = [{ id: 87, index: 0 }, { id: 91, index: 1 }];
+  assert.equal(selectedAppId(reordered, 87), 87);
+  assert.equal(selectedAppId(reordered, 99), 99);
+  assert.equal(selectedAppId([{ index: 4 }], 4), 4);
 });
 
 test('resolution, HiDPI logical preview, and buildConnectOptions respect capabilities gating', () => {
@@ -801,4 +795,130 @@ test('buildStreamingViewportContent preserves viewport-fit=cover and disables pi
     buildStreamingViewportContent(''),
     'width=device-width, initial-scale=1.0, viewport-fit=cover, maximum-scale=1.0, user-scalable=no'
   );
+});
+
+test('unlocked colorSpace, bitDepth, chromaSubsampling, and hdrMode normalize and propagate into connect/offer payloads', async () => {
+  const { buildOfferPayload, normalizeServerCapabilities } = await import(
+    '../../src_assets/common/play/src/webrtc_session.js'
+  );
+  const normalized = normalizePlaySettings({
+    colorSpace: 'p3',
+    bitDepth: 10,
+    chromaSubsampling: '444',
+    hdrMode: 'pq',
+    fullRange: true,
+  });
+  assert.equal(normalized.colorSpace, 'p3');
+  assert.equal(normalized.bitDepth, 10);
+  assert.equal(normalized.chromaSubsampling, '444');
+  assert.equal(normalized.hdrMode, 'pq');
+
+  const invalid = normalizePlaySettings({
+    colorSpace: 'invalid',
+    bitDepth: 12,
+    chromaSubsampling: '422',
+    hdrMode: 'dv',
+  });
+  assert.equal(invalid.colorSpace, 'bt709');
+  assert.equal(invalid.bitDepth, 8);
+  assert.equal(invalid.chromaSubsampling, '420');
+  assert.equal(invalid.hdrMode, 'sdr');
+
+  const caps = normalizeServerCapabilities({
+    platform: 'macos',
+    capabilities: {
+      displayP3: true,
+      hdr: true,
+      tenBit: { h264: false, hevc: true, av1: false },
+      yuv444: { h264: false, hevc: true, av1: false },
+      tenBitYuv444: { h264: false, hevc: true, av1: false },
+    },
+  });
+  assert.equal(caps.displayP3, true);
+  assert.equal(caps.hdr, true);
+  assert.equal(caps.tenBit.hevc, true);
+  assert.equal(caps.yuv444.hevc, true);
+  assert.equal(caps.tenBitYuv444.hevc, true);
+
+  const { options } = buildConnectOptions(
+    normalized,
+    { capabilities: caps, micEnabled: true, clipboardEnabled: true },
+    { width: 1170, height: 2390, iceServers: [], hasTurnRelay: false }
+  );
+  assert.equal(options.colorSpace, 'p3');
+  assert.equal(options.bitDepth, 10);
+  assert.equal(options.chromaSubsampling, '444');
+  assert.equal(options.hdrMode, 'pq');
+
+  const payload = buildOfferPayload(options, 'v=0\r\n', { clientId: 'test-client-1' });
+  assert.equal(payload.colorSpace, 'p3');
+  assert.equal(payload.bitDepth, 10);
+  assert.equal(payload.chromaSubsampling, '444');
+  assert.equal(payload.hdrMode, 'pq');
+});
+
+test('deriveEffectivePlayOptions is pure (does not mutate persisted form) and schema constants stay aligned', () => {
+  assert.deepEqual(TOUCH_MODES, ['ios', 'direct', 'trackpad']);
+  assert.equal(SCALE_MIN, 1.0);
+  assert.equal(SCALE_MAX, 2.0);
+  assert.equal(SHARPNESS_MIN, 0);
+  assert.equal(SHARPNESS_MAX, 0.75);
+  assert.equal(TRACKPAD_SENS_MIN, 0.6);
+  assert.equal(TRACKPAD_SENS_MAX, 3.0);
+
+  const form = createDefaultPlayForm();
+  form.enableMic = true;
+  form.enableClipboard = true;
+  form.forceRelay = true;
+  form.codec = 'av1';
+  form.appid = 42;
+
+  const effective = deriveEffectivePlayOptions(form, {
+    micEnabled: false,
+    clipboardEnabled: false,
+    hasTurnRelay: false,
+    codecs: ['h264', 'hevc'],
+    apps: [{ index: 1, name: 'Desktop' }],
+  });
+
+  // Derived options reflect host limits...
+  assert.equal(effective.enableMic, false);
+  assert.equal(effective.enableClipboard, false);
+  assert.equal(effective.forceRelay, false);
+  assert.equal(effective.codec, 'auto');
+  assert.equal(effective.appid, 1);
+
+  // ...while persisted user preferences on form remain untouched
+  assert.equal(form.enableMic, true);
+  assert.equal(form.enableClipboard, true);
+  assert.equal(form.forceRelay, true);
+  assert.equal(form.codec, 'av1');
+  assert.equal(form.appid, 42);
+});
+
+test('saveHudPosition reuses in-memory orientation cache without re-reading storage.getItem', () => {
+  const backing = createMemoryStorage();
+  let getItemCalls = 0;
+  const storage = {
+    getItem(k) {
+      getItemCalls += 1;
+      return backing.getItem(k);
+    },
+    setItem: backing.setItem,
+    removeItem: backing.removeItem,
+  };
+
+  loadHudPosition({ storage, orientation: 'landscape' });
+  const readsAfterLoad = getItemCalls;
+
+  saveHudPosition({ custom: true, x: 100, y: 20, rx: 0.2, ry: 0.1, dock: 'top' }, { storage, orientation: 'landscape' });
+  saveHudPosition({ custom: true, x: 40, y: 80, rx: 0.5, ry: 0.3, dock: 'none' }, { storage, orientation: 'portrait' });
+  assert.equal(getItemCalls, readsAfterLoad, 'saveHudPosition must not re-read localStorage on writes');
+
+  const landscape = loadHudPosition({ storage, orientation: 'landscape' });
+  const portrait = loadHudPosition({ storage, orientation: 'portrait' });
+  assert.equal(landscape.custom, true);
+  assert.equal(landscape.rx, 0.2);
+  assert.equal(portrait.custom, true);
+  assert.equal(portrait.rx, 0.5);
 });

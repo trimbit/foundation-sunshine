@@ -351,7 +351,7 @@ export function browserButtonToMoonlight(button) {
 /**
  * Encode NV_KEYBOARD_PACKET (14 bytes, header.size = 10 BE).
  */
-export function encodeKeyboardPacket(vk, isDown, modifiers = 0, flags = 0) {
+export function encodeKeyboardPacket(vk, isDown, modifiers = 0, flags = KEY_FLAG.NONE) {
   const { view, bytes } = createPacket(14, isDown ? MAGIC.KEY_DOWN : MAGIC.KEY_UP);
   view.setUint8(8, flags & 0xff);
   view.setInt16(9, vk & 0x00ff, true); // LE16; Sunshine masks packet->keyCode & 0x00FF

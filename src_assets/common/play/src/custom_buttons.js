@@ -9,13 +9,17 @@
 
 import { MODIFIER, MOUSE_BUTTON } from './moonlight_input.js';
 
+import { BUTTON_SIZE_BOUNDS } from './custom_buttons_layout.js';
+
 export const CUSTOM_BUTTONS_STORAGE_KEY = 'lumen.play.customButtons.v1';
-export const BUILTIN_PRESETS_VERSION = 6;
+export const BUILTIN_PRESETS_VERSION = 9;
 export const MAX_IMPORT_JSON_BYTES = 512 * 1024;
 export const MAX_PROFILES_COUNT = 30;
 export const MAX_BUTTONS_PER_PROFILE = 80;
+export const MAX_DOCKS_PER_PROFILE = 6;
 export const PROFILE_DEVICE_OPTIONS = Object.freeze(['desktop', 'mobile']);
 export const ORIENTATION_OPTIONS = Object.freeze(['portrait', 'landscape']);
+export const PLACEMENT_OPTIONS = Object.freeze(['pinned', 'drawer']);
 
 const LEGACY_BUILTIN_BUTTON_IDS = Object.freeze({
   'macos-office': [
@@ -65,10 +69,13 @@ export const CLIENT_ACTION_OPTIONS = Object.freeze([
   { value: 'soft_keyboard', labelKey: 'play.custom_act_soft_keyboard', defaultLabel: '⌨' },
   { value: 'touch_mode', labelKey: 'play.custom_act_touch_mode', defaultLabel: '🖱/👆' },
   { value: 'clipboard_sync', labelKey: 'play.custom_act_clipboard', defaultLabel: '📋' },
+  { value: 'clipboard_copy', labelKey: 'play.custom_act_copy', defaultLabel: '复制' },
+  { value: 'clipboard_paste', labelKey: 'play.custom_act_paste', defaultLabel: '粘贴' },
   { value: 'reset_zoom', labelKey: 'play.custom_act_reset_zoom', defaultLabel: '1×' },
   { value: 'fullscreen', labelKey: 'play.custom_act_fullscreen', defaultLabel: '⛶' },
   { value: 'quick_settings', labelKey: 'play.custom_act_settings', defaultLabel: '⚙' },
   { value: 'pointer_lock', labelKey: 'play.custom_act_pointer_lock', defaultLabel: '◎' },
+  { value: 'toggle_drawer', labelKey: 'play.custom_act_toggle_drawer', defaultLabel: '◨' },
   { value: 'collapse_buttons', labelKey: 'play.custom_act_collapse', defaultLabel: '◧' },
 ]);
 
@@ -224,33 +231,33 @@ export const WIDGET_PALETTE_GROUPS = Object.freeze([
     id: 'macos',
     labelKey: 'play.custom_pal_macos',
     items: [
-      { label: '⌘C', type: 'combo', modifiers: [0x5b], vk: 0x43, trigger: 'tap', width: 52, height: 38 },
-      { label: '⌘V', type: 'combo', modifiers: [0x5b], vk: 0x56, trigger: 'tap', width: 52, height: 38 },
-      { label: '⌘X', type: 'combo', modifiers: [0x5b], vk: 0x58, trigger: 'tap', width: 52, height: 38 },
-      { label: '⌘Z', type: 'combo', modifiers: [0x5b], vk: 0x5a, trigger: 'tap', width: 52, height: 38 },
-      { label: '⌘⇧Z', type: 'combo', modifiers: [0x5b, 0xa0], vk: 0x5a, trigger: 'tap', width: 58, height: 38 },
-      { label: '⌘A', type: 'combo', modifiers: [0x5b], vk: 0x41, trigger: 'tap', width: 52, height: 38 },
-      { label: '⌘S', type: 'combo', modifiers: [0x5b], vk: 0x53, trigger: 'tap', tone: 'green', width: 52, height: 38 },
-      { label: '⌘F', type: 'combo', modifiers: [0x5b], vk: 0x46, trigger: 'tap', tone: 'blue', width: 52, height: 38 },
-      { label: '⌘W', type: 'combo', modifiers: [0x5b], vk: 0x57, trigger: 'tap', tone: 'amber', width: 52, height: 38 },
-      { label: '⌘T', type: 'combo', modifiers: [0x5b], vk: 0x54, trigger: 'tap', width: 52, height: 38 },
-      { label: '⌘N', type: 'combo', modifiers: [0x5b], vk: 0x4e, trigger: 'tap', width: 52, height: 38 },
-      { label: '⌘R', type: 'combo', modifiers: [0x5b], vk: 0x52, trigger: 'tap', width: 52, height: 38 },
-      { label: '⌘+', type: 'combo', modifiers: [0x5b], vk: 0xbb, trigger: 'tap', width: 52, height: 38 },
-      { label: '⌘-', type: 'combo', modifiers: [0x5b], vk: 0xbd, trigger: 'tap', width: 52, height: 38 },
-      { label: '⌘0', type: 'combo', modifiers: [0x5b], vk: 0x30, trigger: 'tap', width: 52, height: 38 },
-      { label: '⌘H', type: 'combo', modifiers: [0x5b], vk: 0x48, trigger: 'tap', width: 52, height: 38 },
-      { label: '⌘Q', type: 'combo', modifiers: [0x5b], vk: 0x51, trigger: 'tap', tone: 'red', width: 52, height: 38 },
-      { label: '⌘␣', type: 'combo', modifiers: [0x5b], vk: 0x20, trigger: 'tap', tone: 'green', width: 56, height: 38 },
-      { label: '⌘Tab', type: 'combo', modifiers: [0x5b], vk: 0x09, trigger: 'switcher', tone: 'blue', width: 62, height: 38 },
-      { label: '⌘⇧3', type: 'combo', modifiers: [0x5b, 0xa0], vk: 0x33, trigger: 'tap', width: 58, height: 38 },
-      { label: '⌘⇧4', type: 'combo', modifiers: [0x5b, 0xa0], vk: 0x34, trigger: 'tap', width: 58, height: 38 },
-      { label: '⌘⌥⎋', type: 'combo', modifiers: [0x5b, 0xa4], vk: 0x1b, trigger: 'tap', tone: 'red', width: 62, height: 38 },
-      { label: '⌃↑', type: 'combo', modifiers: [0xa2], vk: 0x26, trigger: 'tap', width: 52, height: 38 },
-      { label: '⌃↓', type: 'combo', modifiers: [0xa2], vk: 0x28, trigger: 'tap', width: 52, height: 38 },
-      { label: '⌃←', type: 'combo', modifiers: [0xa2], vk: 0x25, trigger: 'tap', width: 52, height: 38 },
-      { label: '⌃→', type: 'combo', modifiers: [0xa2], vk: 0x27, trigger: 'tap', width: 52, height: 38 },
-      { label: '⌃C', type: 'combo', modifiers: [0xa2], vk: 0x43, trigger: 'tap', tone: 'red', width: 52, height: 38 },
+      { label: '⌘C', hint: '复制', type: 'combo', modifiers: [0x5b], vk: 0x43, trigger: 'tap', width: 52, height: 38 },
+      { label: '⌘V', hint: '粘贴', type: 'combo', modifiers: [0x5b], vk: 0x56, trigger: 'tap', width: 52, height: 38 },
+      { label: '⌘X', hint: '剪切', type: 'combo', modifiers: [0x5b], vk: 0x58, trigger: 'tap', width: 52, height: 38 },
+      { label: '⌘Z', hint: '撤销', type: 'combo', modifiers: [0x5b], vk: 0x5a, trigger: 'tap', width: 52, height: 38 },
+      { label: '⌘⇧Z', hint: '重做', type: 'combo', modifiers: [0x5b, 0xa0], vk: 0x5a, trigger: 'tap', width: 58, height: 38 },
+      { label: '⌘A', hint: '全选', type: 'combo', modifiers: [0x5b], vk: 0x41, trigger: 'tap', width: 52, height: 38 },
+      { label: '⌘S', hint: '保存', type: 'combo', modifiers: [0x5b], vk: 0x53, trigger: 'tap', tone: 'green', width: 52, height: 38 },
+      { label: '⌘F', hint: '查找', type: 'combo', modifiers: [0x5b], vk: 0x46, trigger: 'tap', tone: 'blue', width: 52, height: 38 },
+      { label: '⌘W', hint: '关标签', type: 'combo', modifiers: [0x5b], vk: 0x57, trigger: 'tap', tone: 'amber', width: 52, height: 38 },
+      { label: '⌘T', hint: '新标签', type: 'combo', modifiers: [0x5b], vk: 0x54, trigger: 'tap', width: 52, height: 38 },
+      { label: '⌘N', hint: '新建', type: 'combo', modifiers: [0x5b], vk: 0x4e, trigger: 'tap', width: 52, height: 38 },
+      { label: '⌘R', hint: '刷新', type: 'combo', modifiers: [0x5b], vk: 0x52, trigger: 'tap', width: 52, height: 38 },
+      { label: '⌘+', hint: '放大', type: 'combo', modifiers: [0x5b], vk: 0xbb, trigger: 'tap', width: 52, height: 38 },
+      { label: '⌘-', hint: '缩小', type: 'combo', modifiers: [0x5b], vk: 0xbd, trigger: 'tap', width: 52, height: 38 },
+      { label: '⌘0', hint: '默认缩放', type: 'combo', modifiers: [0x5b], vk: 0x30, trigger: 'tap', width: 52, height: 38 },
+      { label: '⌘H', hint: '隐藏', type: 'combo', modifiers: [0x5b], vk: 0x48, trigger: 'tap', width: 52, height: 38 },
+      { label: '⌘Q', hint: '退出', type: 'combo', modifiers: [0x5b], vk: 0x51, trigger: 'tap', tone: 'red', width: 52, height: 38 },
+      { label: '⌘␣', hint: '聚焦搜索', type: 'combo', modifiers: [0x5b], vk: 0x20, trigger: 'tap', tone: 'green', width: 56, height: 38 },
+      { label: '⌘Tab', hint: '切应用', type: 'combo', modifiers: [0x5b], vk: 0x09, trigger: 'switcher', tone: 'blue', width: 62, height: 38 },
+      { label: '⌘⇧3', hint: '全屏截图', type: 'combo', modifiers: [0x5b, 0xa0], vk: 0x33, trigger: 'tap', width: 58, height: 38 },
+      { label: '⌘⇧4', hint: '区域截图', type: 'combo', modifiers: [0x5b, 0xa0], vk: 0x34, trigger: 'tap', width: 58, height: 38 },
+      { label: '⌘⌥⎋', hint: '强制退出', type: 'combo', modifiers: [0x5b, 0xa4], vk: 0x1b, trigger: 'tap', tone: 'red', width: 62, height: 38 },
+      { label: '⌃↑', hint: '调度中心', type: 'combo', modifiers: [0xa2], vk: 0x26, trigger: 'tap', width: 52, height: 38 },
+      { label: '⌃↓', hint: '应用窗口', type: 'combo', modifiers: [0xa2], vk: 0x28, trigger: 'tap', width: 52, height: 38 },
+      { label: '⌃←', hint: '左桌面', type: 'combo', modifiers: [0xa2], vk: 0x25, trigger: 'tap', width: 52, height: 38 },
+      { label: '⌃→', hint: '右桌面', type: 'combo', modifiers: [0xa2], vk: 0x27, trigger: 'tap', width: 52, height: 38 },
+      { label: '⌃C', hint: '中断', type: 'combo', modifiers: [0xa2], vk: 0x43, trigger: 'tap', tone: 'red', width: 52, height: 38 },
     ],
   },
   {
@@ -260,26 +267,26 @@ export const WIDGET_PALETTE_GROUPS = Object.freeze([
       { label: 'Win', type: 'key', vk: 0x5b, trigger: 'toggle', tone: 'blue', width: 54, height: 40, fontSize: 13 },
       { label: 'Ctrl', type: 'key', vk: 0xa2, trigger: 'toggle', width: 54, height: 40, fontSize: 13 },
       { label: 'Alt', type: 'key', vk: 0xa4, trigger: 'toggle', width: 54, height: 40, fontSize: 13 },
-      { label: 'Ctrl+C', type: 'combo', modifiers: [0xa2], vk: 0x43, trigger: 'tap', width: 62, height: 38, fontSize: 12 },
-      { label: 'Ctrl+V', type: 'combo', modifiers: [0xa2], vk: 0x56, trigger: 'tap', width: 62, height: 38, fontSize: 12 },
-      { label: 'Ctrl+X', type: 'combo', modifiers: [0xa2], vk: 0x58, trigger: 'tap', width: 62, height: 38, fontSize: 12 },
-      { label: 'Ctrl+Z', type: 'combo', modifiers: [0xa2], vk: 0x5a, trigger: 'tap', width: 62, height: 38, fontSize: 12 },
-      { label: 'Ctrl+⇧Z', type: 'combo', modifiers: [0xa2, 0xa0], vk: 0x5a, trigger: 'tap', width: 68, height: 38, fontSize: 12 },
-      { label: 'Ctrl+S', type: 'combo', modifiers: [0xa2], vk: 0x53, trigger: 'tap', tone: 'green', width: 62, height: 38, fontSize: 12 },
-      { label: 'Ctrl+F', type: 'combo', modifiers: [0xa2], vk: 0x46, trigger: 'tap', tone: 'blue', width: 62, height: 38, fontSize: 12 },
-      { label: 'Ctrl+W', type: 'combo', modifiers: [0xa2], vk: 0x57, trigger: 'tap', tone: 'amber', width: 62, height: 38, fontSize: 12 },
-      { label: 'Ctrl+T', type: 'combo', modifiers: [0xa2], vk: 0x54, trigger: 'tap', width: 62, height: 38, fontSize: 12 },
-      { label: 'Ctrl+', type: 'combo', modifiers: [0xa2], vk: 0xbb, trigger: 'tap', width: 62, height: 38, fontSize: 12 },
-      { label: 'Ctrl-', type: 'combo', modifiers: [0xa2], vk: 0xbd, trigger: 'tap', width: 62, height: 38, fontSize: 12 },
-      { label: 'Ctrl+0', type: 'combo', modifiers: [0xa2], vk: 0x30, trigger: 'tap', width: 62, height: 38, fontSize: 12 },
-      { label: 'Alt+Tab', type: 'combo', modifiers: [0xa4], vk: 0x09, trigger: 'switcher', tone: 'blue', width: 68, height: 38, fontSize: 12 },
-      { label: 'Alt+F4', type: 'combo', modifiers: [0xa4], vk: 0x73, trigger: 'tap', tone: 'red', width: 64, height: 38, fontSize: 12 },
-      { label: 'Win+D', type: 'combo', modifiers: [0x5b], vk: 0x44, trigger: 'tap', tone: 'green', width: 62, height: 38, fontSize: 12 },
-      { label: 'Win+Tab', type: 'combo', modifiers: [0x5b], vk: 0x09, trigger: 'tap', tone: 'blue', width: 68, height: 38, fontSize: 12 },
-      { label: 'Win+E', type: 'combo', modifiers: [0x5b], vk: 0x45, trigger: 'tap', width: 62, height: 38, fontSize: 12 },
-      { label: 'Win+V', type: 'combo', modifiers: [0x5b], vk: 0x56, trigger: 'tap', width: 62, height: 38, fontSize: 12 },
-      { label: 'Win+⇧S', type: 'combo', modifiers: [0x5b, 0xa0], vk: 0x53, trigger: 'tap', width: 68, height: 38, fontSize: 12 },
-      { label: 'TaskMgr', type: 'combo', modifiers: [0xa2, 0xa0], vk: 0x1b, trigger: 'tap', tone: 'red', width: 70, height: 38, fontSize: 11 },
+      { label: 'Ctrl+C', hint: '复制', type: 'combo', modifiers: [0xa2], vk: 0x43, trigger: 'tap', width: 62, height: 38, fontSize: 12 },
+      { label: 'Ctrl+V', hint: '粘贴', type: 'combo', modifiers: [0xa2], vk: 0x56, trigger: 'tap', width: 62, height: 38, fontSize: 12 },
+      { label: 'Ctrl+X', hint: '剪切', type: 'combo', modifiers: [0xa2], vk: 0x58, trigger: 'tap', width: 62, height: 38, fontSize: 12 },
+      { label: 'Ctrl+Z', hint: '撤销', type: 'combo', modifiers: [0xa2], vk: 0x5a, trigger: 'tap', width: 62, height: 38, fontSize: 12 },
+      { label: 'Ctrl+⇧Z', hint: '重做', type: 'combo', modifiers: [0xa2, 0xa0], vk: 0x5a, trigger: 'tap', width: 68, height: 38, fontSize: 12 },
+      { label: 'Ctrl+S', hint: '保存', type: 'combo', modifiers: [0xa2], vk: 0x53, trigger: 'tap', tone: 'green', width: 62, height: 38, fontSize: 12 },
+      { label: 'Ctrl+F', hint: '查找', type: 'combo', modifiers: [0xa2], vk: 0x46, trigger: 'tap', tone: 'blue', width: 62, height: 38, fontSize: 12 },
+      { label: 'Ctrl+W', hint: '关标签', type: 'combo', modifiers: [0xa2], vk: 0x57, trigger: 'tap', tone: 'amber', width: 62, height: 38, fontSize: 12 },
+      { label: 'Ctrl+T', hint: '新标签', type: 'combo', modifiers: [0xa2], vk: 0x54, trigger: 'tap', width: 62, height: 38, fontSize: 12 },
+      { label: 'Ctrl+', hint: '放大', type: 'combo', modifiers: [0xa2], vk: 0xbb, trigger: 'tap', width: 62, height: 38, fontSize: 12 },
+      { label: 'Ctrl-', hint: '缩小', type: 'combo', modifiers: [0xa2], vk: 0xbd, trigger: 'tap', width: 62, height: 38, fontSize: 12 },
+      { label: 'Ctrl+0', hint: '默认缩放', type: 'combo', modifiers: [0xa2], vk: 0x30, trigger: 'tap', width: 62, height: 38, fontSize: 12 },
+      { label: 'Alt+Tab', hint: '切窗口', type: 'combo', modifiers: [0xa4], vk: 0x09, trigger: 'switcher', tone: 'blue', width: 68, height: 38, fontSize: 12 },
+      { label: 'Alt+F4', hint: '关闭窗口', type: 'combo', modifiers: [0xa4], vk: 0x73, trigger: 'tap', tone: 'red', width: 64, height: 38, fontSize: 12 },
+      { label: 'Win+D', hint: '显示桌面', type: 'combo', modifiers: [0x5b], vk: 0x44, trigger: 'tap', tone: 'green', width: 62, height: 38, fontSize: 12 },
+      { label: 'Win+Tab', hint: '任务视图', type: 'combo', modifiers: [0x5b], vk: 0x09, trigger: 'tap', tone: 'blue', width: 68, height: 38, fontSize: 12 },
+      { label: 'Win+E', hint: '资源管理器', type: 'combo', modifiers: [0x5b], vk: 0x45, trigger: 'tap', width: 62, height: 38, fontSize: 12 },
+      { label: 'Win+V', hint: '剪贴板历史', type: 'combo', modifiers: [0x5b], vk: 0x56, trigger: 'tap', width: 62, height: 38, fontSize: 12 },
+      { label: 'Win+⇧S', hint: '截图', type: 'combo', modifiers: [0x5b, 0xa0], vk: 0x53, trigger: 'tap', width: 68, height: 38, fontSize: 12 },
+      { label: 'TaskMgr', hint: '任务管理器', type: 'combo', modifiers: [0xa2, 0xa0], vk: 0x1b, trigger: 'tap', tone: 'red', width: 70, height: 38, fontSize: 11 },
     ],
   },
   {
@@ -332,14 +339,18 @@ export const WIDGET_PALETTE_GROUPS = Object.freeze([
     id: 'advanced',
     labelKey: 'play.custom_pal_advanced',
     items: [
-      { label: '⌨', type: 'action', action: 'soft_keyboard', trigger: 'tap', shape: 'pill', width: 48, height: 38, fontSize: 15 },
-      { label: '🖱/👆', type: 'action', action: 'touch_mode', trigger: 'tap', shape: 'pill', width: 56, height: 38, fontSize: 12 },
-      { label: '📋', type: 'action', action: 'clipboard_sync', trigger: 'tap', shape: 'pill', width: 46, height: 38, fontSize: 14 },
-      { label: '1×', type: 'action', action: 'reset_zoom', trigger: 'tap', shape: 'pill', width: 46, height: 38, fontSize: 12 },
-      { label: '⛶', type: 'action', action: 'fullscreen', trigger: 'tap', shape: 'pill', width: 46, height: 38, fontSize: 14 },
-      { label: '◧', type: 'action', action: 'collapse_buttons', trigger: 'tap', shape: 'pill', width: 46, height: 38, fontSize: 14 },
+      { label: '复制', hint: '复制并同步', type: 'action', action: 'clipboard_copy', trigger: 'tap', tone: 'blue', width: 54, height: 38, fontSize: 12 },
+      { label: '粘贴', hint: '同步本地并粘贴', type: 'action', action: 'clipboard_paste', trigger: 'tap', tone: 'green', width: 54, height: 38, fontSize: 12 },
+      { label: '📋', hint: '双向同步剪贴板', type: 'action', action: 'clipboard_sync', trigger: 'tap', shape: 'pill', width: 46, height: 38, fontSize: 14 },
+      { label: '⌨', hint: '软键盘', type: 'action', action: 'soft_keyboard', trigger: 'tap', shape: 'pill', width: 48, height: 38, fontSize: 15 },
+      { label: '🖱/👆', hint: '切触控模式', type: 'action', action: 'touch_mode', trigger: 'tap', shape: 'pill', width: 56, height: 38, fontSize: 12 },
+      { label: '1×', hint: '重置缩放', type: 'action', action: 'reset_zoom', trigger: 'tap', shape: 'pill', width: 46, height: 38, fontSize: 12 },
+      { label: '⛶', hint: '切换全屏', type: 'action', action: 'fullscreen', trigger: 'tap', shape: 'pill', width: 46, height: 38, fontSize: 14 },
+      { label: '◧', hint: '隐藏全部按键', type: 'action', action: 'collapse_buttons', trigger: 'tap', shape: 'pill', width: 46, height: 38, fontSize: 14 },
       {
+        templateId: 'select_all_copy',
         label: '全选复制',
+        hint: '自动全选+复制',
         type: 'macro',
         trigger: 'tap',
         tone: 'green',
@@ -352,7 +363,7 @@ export const WIDGET_PALETTE_GROUPS = Object.freeze([
           { kind: 'combo', modifiers: [0x5b], vk: 0x43 },
         ],
       },
-      { label: '文本', type: 'text', text: '', trigger: 'tap', width: 64, height: 38, fontSize: 12 },
+      { label: '文本', hint: '固定文本输入', type: 'text', text: '', trigger: 'tap', width: 64, height: 38, fontSize: 12 },
     ],
   },
 ]);
@@ -428,7 +439,7 @@ export function getWidgetPaletteGroupsForPlatform(hostPlatform = '') {
         return {
           ...g,
           items: g.items.map((item) =>
-            item.type === 'macro' && item.label === '全选复制' && Array.isArray(item.macroSteps)
+            item.type === 'macro' && item.templateId === 'select_all_copy' && Array.isArray(item.macroSteps)
               ? {
                   ...item,
                   macroSteps: item.macroSteps.map((step) =>
@@ -509,8 +520,8 @@ function sanitizeButtonLayoutEntry(raw, fallback) {
   return {
     xPct: Math.round(clamp(raw.xPct, 2, 98, fallback.xPct) * 10) / 10,
     yPct: Math.round(clamp(raw.yPct, 6, 96, fallback.yPct) * 10) / 10,
-    width: Math.round(clamp(raw.width, 32, 180, fallback.width)),
-    height: Math.round(clamp(raw.height, 28, 120, fallback.height)),
+    width: Math.round(clamp(raw.width, BUTTON_SIZE_BOUNDS.minW, BUTTON_SIZE_BOUNDS.maxW, fallback.width)),
+    height: Math.round(clamp(raw.height, BUTTON_SIZE_BOUNDS.minH, BUTTON_SIZE_BOUNDS.maxH, fallback.height)),
   };
 }
 
@@ -633,21 +644,47 @@ export function sanitizeButton(raw = {}) {
       : {};
   const xPct = Math.round(clamp(src.xPct, 2, 98, clamp(fallbackGeom.xPct, 2, 98, 50)) * 10) / 10;
   const yPct = Math.round(clamp(src.yPct, 6, 96, clamp(fallbackGeom.yPct, 6, 96, 50)) * 10) / 10;
-  const width = Math.round(clamp(src.width, 32, 180, clamp(fallbackGeom.width, 32, 180, 54)));
-  const height = Math.round(clamp(src.height, 28, 120, clamp(fallbackGeom.height, 28, 120, 42)));
+  const width = Math.round(
+    clamp(
+      src.width,
+      BUTTON_SIZE_BOUNDS.minW,
+      BUTTON_SIZE_BOUNDS.maxW,
+      clamp(fallbackGeom.width, BUTTON_SIZE_BOUNDS.minW, BUTTON_SIZE_BOUNDS.maxW, 54)
+    )
+  );
+  const height = Math.round(
+    clamp(
+      src.height,
+      BUTTON_SIZE_BOUNDS.minH,
+      BUTTON_SIZE_BOUNDS.maxH,
+      clamp(fallbackGeom.height, BUTTON_SIZE_BOUNDS.minH, BUTTON_SIZE_BOUNDS.maxH, 42)
+    )
+  );
   const baseGeom = { xPct, yPct, width, height };
 
+  const syncOrientationSize = Boolean(src.syncOrientationSize);
   let layouts = null;
   if (isPlainObject(src.layouts)) {
     const cleanLayouts = {};
     for (const orient of ORIENTATION_OPTIONS) {
       const entry = sanitizeButtonLayoutEntry(src.layouts[orient], baseGeom);
-      if (entry) cleanLayouts[orient] = entry;
+      if (entry) {
+        cleanLayouts[orient] = syncOrientationSize
+          ? { ...entry, width, height }
+          : entry;
+      }
     }
     if (Object.keys(cleanLayouts).length > 0) {
       layouts = cleanLayouts;
     }
   }
+
+  const rawDockId = typeof src.dockId === 'string' && src.dockId.trim() ? src.dockId.trim().slice(0, 32) : null;
+  const placement = rawDockId
+    ? 'drawer'
+    : PLACEMENT_OPTIONS.includes(src.placement)
+      ? src.placement
+      : 'pinned';
 
   const sanitized = {
     id: typeof src.id === 'string' && src.id.trim() ? src.id.trim() : createButtonId(),
@@ -677,6 +714,9 @@ export function sanitizeButton(raw = {}) {
         : Math.round(clamp(src.opacity, 0.2, 1.0, 0.85) * 100) / 100,
     fontSize: Math.round(clamp(src.fontSize, 10, 22, 13)),
     locked: Boolean(src.locked),
+    syncOrientationSize,
+    dockId: rawDockId,
+    placement,
   };
   if (layouts) {
     sanitized.layouts = layouts;
@@ -697,8 +737,111 @@ const BUILTIN_PROFILE_PLATFORM_MAP = Object.freeze({
   'mobile-windows-terminal': 'windows',
 });
 
+export function createDockId() {
+  return `dock-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+}
+
+export function sanitizeDock(raw = {}) {
+  const src = isPlainObject(raw) ? raw : {};
+  return {
+    id: typeof src.id === 'string' && src.id.trim() ? src.id.trim().slice(0, 32) : createDockId(),
+    label: typeof src.label === 'string' ? src.label.trim().slice(0, 14) : '',
+    xPct: Math.round(clamp(src.xPct, 1, 99, 98) * 10) / 10,
+    yPct: Math.round(clamp(src.yPct, 10, 90, 50) * 10) / 10,
+    autoCollapse: src.autoCollapse !== false,
+  };
+}
+
+export const BUILTIN_PROFILE_DOCKS = Object.freeze({
+  'desktop-shortcuts': {
+    docks: [{ id: 'dock-win', label: '窗口', xPct: 98, yPct: 34, autoCollapse: true }],
+    map: { 'ds-sp-l': 'dock-win', 'ds-sp-r': 'dock-win', 'ds-close': 'dock-win', 'ds-quit': 'dock-win', 'ds-shot': 'dock-win' },
+  },
+  'desktop-minimal': {
+    docks: [{ id: 'dock-more', label: '更多', xPct: 98, yPct: 34, autoCollapse: true }],
+    map: { 'dm-mc': 'dock-more', 'dm-close': 'dock-more' },
+  },
+  'mobile-onehand': {
+    docks: [{ id: 'dock-ext', label: '扩展', xPct: 98, yPct: 34, autoCollapse: true }],
+    map: { 'm1-cmd': 'dock-ext', 'm1-touch': 'dock-ext', 'm1-lmb': 'dock-ext', 'm1-bs': 'dock-ext' },
+  },
+  'mobile-office': {
+    docks: [
+      { id: 'dock-mod', label: '修饰', xPct: 2, yPct: 34, autoCollapse: true },
+      { id: 'dock-edit', label: '编辑', xPct: 98, yPct: 34, autoCollapse: true },
+    ],
+    map: {
+      'mo-cmd': 'dock-mod', 'mo-ctrl': 'dock-mod', 'mo-opt': 'dock-mod', 'mo-shift': 'dock-mod', 'mo-tab': 'dock-mod', 'mo-lmb': 'dock-mod',
+      'mo-spot': 'dock-edit', 'mo-copy': 'dock-edit', 'mo-paste': 'dock-edit', 'mo-undo': 'dock-edit', 'mo-bs': 'dock-edit', 'mo-ret': 'dock-edit',
+    },
+  },
+  'mobile-terminal': {
+    docks: [
+      { id: 'dock-nav', label: '方向', xPct: 2, yPct: 34, autoCollapse: false },
+      { id: 'dock-edit', label: '编辑', xPct: 98, yPct: 34, autoCollapse: true },
+    ],
+    map: {
+      'mt-up': 'dock-nav', 'mt-left': 'dock-nav', 'mt-down': 'dock-nav', 'mt-right': 'dock-nav', 'mt-scrup': 'dock-nav', 'mt-scrdn': 'dock-nav',
+      'mt-save': 'dock-edit', 'mt-find': 'dock-edit', 'mt-bs': 'dock-edit', 'mt-ret': 'dock-edit',
+    },
+  },
+  'desktop-windows-shortcuts': {
+    docks: [{ id: 'dock-win', label: '窗口', xPct: 98, yPct: 34, autoCollapse: true }],
+    map: { 'win-tab': 'dock-win', 'win-v': 'dock-win', 'win-close': 'dock-win', 'win-taskmgr': 'dock-win', 'win-altf4': 'dock-win' },
+  },
+  'desktop-windows-minimal': {
+    docks: [{ id: 'dock-more', label: '更多', xPct: 98, yPct: 34, autoCollapse: true }],
+    map: { 'dwm-e': 'dock-more', 'dwm-close': 'dock-more' },
+  },
+  'mobile-windows-onehand': {
+    docks: [{ id: 'dock-ext', label: '扩展', xPct: 98, yPct: 34, autoCollapse: true }],
+    map: { 'mwin1-ctrl': 'dock-ext', 'mwin1-touch': 'dock-ext', 'mwin1-lmb': 'dock-ext', 'mwin1-bs': 'dock-ext' },
+  },
+  'mobile-windows-office': {
+    docks: [
+      { id: 'dock-mod', label: '修饰', xPct: 2, yPct: 34, autoCollapse: true },
+      { id: 'dock-edit', label: '编辑', xPct: 98, yPct: 34, autoCollapse: true },
+    ],
+    map: {
+      'mwin-win': 'dock-mod', 'mwin-ctrl': 'dock-mod', 'mwin-alt': 'dock-mod', 'mwin-shift': 'dock-mod', 'mwin-tab': 'dock-mod', 'mwin-lmb': 'dock-mod',
+      'mwin-d': 'dock-edit', 'mwin-copy': 'dock-edit', 'mwin-paste': 'dock-edit', 'mwin-undo': 'dock-edit', 'mwin-bs': 'dock-edit', 'mwin-ret': 'dock-edit',
+    },
+  },
+  'mobile-windows-terminal': {
+    docks: [
+      { id: 'dock-nav', label: '方向', xPct: 2, yPct: 34, autoCollapse: false },
+      { id: 'dock-edit', label: '编辑', xPct: 98, yPct: 34, autoCollapse: true },
+    ],
+    map: {
+      'mwint-up': 'dock-nav', 'mwint-left': 'dock-nav', 'mwint-down': 'dock-nav', 'mwint-right': 'dock-nav', 'mwint-scrup': 'dock-nav', 'mwint-scrdn': 'dock-nav',
+      'mwint-save': 'dock-edit', 'mwint-find': 'dock-edit', 'mwint-bs': 'dock-edit', 'mwint-ret': 'dock-edit',
+    },
+  },
+});
+
+function applyDefaultBuiltinDocks(profiles) {
+  return profiles.map((p) => {
+    const spec = BUILTIN_PROFILE_DOCKS[p.id];
+    if (!spec) return { ...p, docks: Array.isArray(p.docks) ? p.docks.map(sanitizeDock) : [] };
+    return {
+      ...p,
+      docks: spec.docks.map(sanitizeDock),
+      buttons: p.buttons.map((b) => {
+        const dockId = spec.map[b.id] || null;
+        return {
+          ...b,
+          dockId,
+          placement: dockId ? 'drawer' : 'pinned',
+          // All built-in buttons (outside and folded inside docks) are freely movable out-of-the-box
+          locked: false,
+        };
+      }),
+    };
+  });
+}
+
 export function createBuiltinProfiles() {
-  return [
+  return applyDefaultBuiltinDocks([
     {
       id: 'desktop-shortcuts',
       name: '桌面 · 防拦截快捷键',
@@ -1429,7 +1572,7 @@ export function createBuiltinProfiles() {
         },
       ].map(sanitizeButton),
     },
-  ];
+  ]);
 }
 
 export function isMacHostPlatform(hostPlatform = '') {
@@ -1518,13 +1661,14 @@ export function createDefaultCustomButtonsState({ isTouch = false, hostPlatform 
     builtinPresetsVersion: BUILTIN_PRESETS_VERSION,
     enabled: false,
     collapsed: false,
+    idleDim: true,
     showFloatingBall: true,
     fabPos: { xPct: 95, yPct: 32 },
     fabPosByOrientation: {
       portrait: { xPct: 93, yPct: 26 },
       landscape: { xPct: 95, yPct: 32 },
     },
-    globalOpacity: 0.85,
+    globalOpacity: 0.88,
     snapToGrid: true,
     activeProfileId: getRecommendedProfileId(profiles, { isTouch, hostPlatform }),
     profiles,
@@ -1533,7 +1677,23 @@ export function createDefaultCustomButtonsState({ isTouch = false, hostPlatform 
 
 export function sanitizeProfile(raw = {}) {
   const src = isPlainObject(raw) ? raw : {};
+  const seenDockIds = new Set();
+  const docks = Array.isArray(src.docks)
+    ? src.docks
+        .filter(isPlainObject)
+        .slice(0, MAX_DOCKS_PER_PROFILE)
+        .map((d) => {
+          const clean = sanitizeDock(d);
+          while (seenDockIds.has(clean.id)) {
+            clean.id = createDockId();
+          }
+          seenDockIds.add(clean.id);
+          return clean;
+        })
+    : [];
+
   const seenIds = new Set();
+  let needsLegacyDock = false;
   const buttons = Array.isArray(src.buttons)
     ? src.buttons
         .filter(isPlainObject)
@@ -1544,9 +1704,30 @@ export function sanitizeProfile(raw = {}) {
             clean.id = createButtonId();
           }
           seenIds.add(clean.id);
+          if (clean.dockId && !seenDockIds.has(clean.dockId)) {
+            clean.dockId = null;
+            clean.placement = 'pinned';
+          } else if (!clean.dockId && clean.placement === 'drawer') {
+            needsLegacyDock = true;
+          }
           return clean;
         })
     : [];
+
+  if (needsLegacyDock) {
+    let targetDock = docks[0];
+    if (!targetDock) {
+      targetDock = sanitizeDock({ id: 'dock-main', label: '', xPct: 98, yPct: 50, autoCollapse: true });
+      docks.push(targetDock);
+      seenDockIds.add(targetDock.id);
+    }
+    for (const b of buttons) {
+      if (!b.dockId && b.placement === 'drawer') {
+        b.dockId = targetDock.id;
+      }
+    }
+  }
+
   const device = PROFILE_DEVICE_OPTIONS.includes(src.device) ? src.device : null;
   const id = typeof src.id === 'string' && src.id.trim() ? src.id.trim() : createProfileId();
   const builtin = Boolean(src.builtin);
@@ -1563,6 +1744,7 @@ export function sanitizeProfile(raw = {}) {
     device,
     platform,
     builtin,
+    docks,
     buttons,
   };
 }
@@ -1679,6 +1861,29 @@ export function loadCustomButtonsState({ isTouch = false, hostPlatform = '' } = 
           return changed ? { ...p, buttons: nextButtons } : p;
         });
       }
+      if (storedPresetVer < 9) {
+        // v6/v7/v8 -> v9 upgrade: partition built-in profiles into multi-dock sidebars and unlock
+        // all built-in buttons (both outside and inside docks) so every button can be adjusted freely.
+        profiles = profiles.map((p) => {
+          if (!p.builtin || !Array.isArray(p.buttons)) return p;
+          const spec = BUILTIN_PROFILE_DOCKS[p.id];
+          if (!spec) return p;
+          const hasDocks = Array.isArray(p.docks) && p.docks.length > 0;
+          return {
+            ...p,
+            docks: hasDocks ? p.docks : spec.docks.map(sanitizeDock),
+            buttons: p.buttons.map((b) => {
+              const dockId = storedPresetVer < 8 ? (spec.map[b.id] || null) : (b.dockId || null);
+              return {
+                ...b,
+                dockId,
+                placement: dockId ? 'drawer' : 'pinned',
+                locked: false,
+              };
+            }),
+          };
+        });
+      }
     }
 
     const activeProfile = profiles.find((p) => p.id === activeProfileId);
@@ -1699,15 +1904,23 @@ export function loadCustomButtonsState({ isTouch = false, hostPlatform = '' } = 
       isPlainObject(parsed.fabPos) ? fabPos : fallback.fabPosByOrientation.portrait
     );
 
+    const idleDim =
+      typeof parsed.idleDim === 'boolean'
+        ? parsed.idleDim
+        : Number(parsed.idleDimSeconds) === 0
+          ? false
+          : true;
+
     return {
       version: 1,
       builtinPresetsVersion: BUILTIN_PRESETS_VERSION,
       enabled: Boolean(parsed.enabled),
       collapsed: Boolean(parsed.collapsed),
+      idleDim,
       showFloatingBall: parsed.showFloatingBall !== false,
       fabPos,
       fabPosByOrientation,
-      globalOpacity: Math.round(clamp(parsed.globalOpacity, 0.25, 1.0, 0.85) * 100) / 100,
+      globalOpacity: Math.round(clamp(parsed.globalOpacity, 0.25, 1.0, 0.88) * 100) / 100,
       snapToGrid: parsed.snapToGrid !== false,
       activeProfileId,
       profiles,
@@ -1739,10 +1952,11 @@ export function saveCustomButtonsState(state) {
           : BUILTIN_PRESETS_VERSION,
       enabled: Boolean(src.enabled),
       collapsed: Boolean(src.collapsed),
+      idleDim: src.idleDim !== false,
       showFloatingBall: src.showFloatingBall !== false,
       fabPos,
       fabPosByOrientation,
-      globalOpacity: Math.round(clamp(src.globalOpacity, 0.25, 1.0, 0.85) * 100) / 100,
+      globalOpacity: Math.round(clamp(src.globalOpacity, 0.25, 1.0, 0.88) * 100) / 100,
       snapToGrid: Boolean(src.snapToGrid),
       activeProfileId: src.activeProfileId,
       profiles: Array.isArray(src.profiles)
@@ -1761,6 +1975,7 @@ export function exportProfileJson(profile) {
       exportedAt: new Date().toISOString(),
       profile: {
         name: clean.name,
+        docks: clean.docks,
         buttons: clean.buttons,
       },
     },
@@ -1776,6 +1991,7 @@ export function exportAllProfilesJson(state) {
         return {
           name: clean.name,
           builtin: clean.builtin,
+          docks: clean.docks,
           buttons: clean.buttons,
         };
       })

@@ -9,6 +9,7 @@ import {
   setDefaultUploadDir,
   uploadFileChunked,
 } from '../../src_assets/common/play/src/file_transfer.js';
+import { setCsrfHeadersProvider } from '../../src_assets/common/play/src/play_http.js';
 
 function makeJsonRes(body, status = 200) {
   return {
@@ -181,4 +182,55 @@ test('computePacingDelayMs and uploadFileChunked throttle inter-chunk uploads wh
       assert.ok(Date.now() - startedAt >= 15);
     }
   );
+});
+
+test('all 5 file_transfer POST endpoints attach CSRF headers from cookie fallback and provider', async () => {
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  const seenHeaders = [];
+
+  globalThis.document = { cookie: '__Host-sunshine_csrf_47989=cookie-csrf-47989; __Host-sunshine_csrf=fallback' };
+  globalThis.window = { location: { port: '47990' } };
+
+  try {
+    await withMockFetch(
+      async (url, opts) => {
+        seenHeaders.push({ url, csrf: opts.headers?.['X-CSRF-Token'] });
+        if (url === '/api/files/config') return makeJsonRes({ status: true });
+        if (url === '/api/files/upload/abort') return makeJsonRes({ status: true });
+        if (url === '/api/files/upload/init') return makeJsonRes({ status: true, uploadId: 'u-csrf', chunkSize: 256 * 1024 });
+        if (url.startsWith('/api/files/upload/chunk')) return makeJsonRes({ status: true });
+        if (url === '/api/files/upload/finish') return makeJsonRes({ status: true, filename: 'a.bin' });
+        throw new Error(`Unexpected URL ${url}`);
+      },
+      async () => {
+        await setDefaultUploadDir('Downloads');
+        await abortUploadSession('u-abort');
+        await uploadFileChunked(makeFakeFile('a.bin', 1024), { dir: 'Downloads' });
+
+        assert.equal(seenHeaders.length, 5);
+        for (const entry of seenHeaders) {
+          assert.equal(entry.csrf, 'cookie-csrf-47989', `missing cookie CSRF on ${entry.url}`);
+        }
+
+        // Provider overrides cookie extraction across all endpoints
+        seenHeaders.length = 0;
+        setCsrfHeadersProvider(() => ({ 'X-CSRF-Token': 'provider-csrf-999' }));
+        await setDefaultUploadDir('Downloads');
+        await abortUploadSession('u-abort-2');
+        await uploadFileChunked(makeFakeFile('b.bin', 1024), { dir: 'Downloads' });
+
+        assert.equal(seenHeaders.length, 5);
+        for (const entry of seenHeaders) {
+          assert.equal(entry.csrf, 'provider-csrf-999', `missing provider CSRF on ${entry.url}`);
+        }
+      }
+    );
+  } finally {
+    setCsrfHeadersProvider(null);
+    if (prevDoc === undefined) delete globalThis.document;
+    else globalThis.document = prevDoc;
+    if (prevWin === undefined) delete globalThis.window;
+    else globalThis.window = prevWin;
+  }
 });
