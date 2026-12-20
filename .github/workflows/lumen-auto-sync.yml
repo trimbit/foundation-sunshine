@@ -222,13 +222,13 @@ jobs:
         shell: pwsh
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          node --test tests/web/*.mjs
           New-Item -ItemType Directory -Force -Path build/assets/play | Out-Null
           Push-Location src_assets/common/play
           npm ci
           $env:PLAY_OUT_DIR = "${{ github.workspace }}\build\assets\play"
           npm run build
           Pop-Location
+          node --test tests/web/*.mjs
           if (-not (Test-Path build/assets/play/index.html)) {
             throw "build/assets/play/index.html was not produced"
           }
@@ -336,6 +336,7 @@ jobs:
             sunshine \
             silence_gate_unit_tests \
             video_stepped_idle_unit_tests \
+            webrtc_protocol_unit_tests \
             webrtc_transport_unit_tests \
             web_files_unit_tests
 
@@ -345,6 +346,7 @@ jobs:
           echo "=== Running Lumen C++ unit tests ==="
           ./build/tests/silence_gate_unit_tests.exe
           ./build/tests/video_stepped_idle_unit_tests.exe
+          ./build/tests/webrtc_protocol_unit_tests.exe
           ./build/tests/webrtc_transport_unit_tests.exe
           ./build/tests/web_files_unit_tests.exe
 
