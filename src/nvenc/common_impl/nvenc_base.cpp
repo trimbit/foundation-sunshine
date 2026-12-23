@@ -4,6 +4,7 @@
  */
 #include "nvenc_base.h"
 
+#include "../nvenc_rate_control.h"
 #include "nvenc_utils.h"
 
 #include "../frame_budget.h"
@@ -260,6 +261,10 @@ namespace nvenc {
       num_nvenc_engines,
       config.frame_budget_guard,
       { video_format, split_mode, init_params.enableWeightedPrediction != 0 });
+    const bool disable_two_pass_for_budget =
+      config.frame_budget_guard &&
+      budget_verdict.disable_two_pass &&
+      config.two_pass != nvenc_two_pass::disabled;
     if (budget_verdict.clamped) {
       auto f = stat_trackers::two_digits_after_decimal();
       BOOST_LOG(warning) << "NvEnc: frame budget guard clamped preset P" << budget_verdict.configured_preset
@@ -270,6 +275,16 @@ namespace nvenc {
                          << ", P" << budget_verdict.configured_preset << " est " << f % budget_verdict.configured_estimated_ms << "ms"
                          << (budget_verdict.num_engines > 1 ? ", multi-NVENC" : "")
                          << (budget_verdict.budget_exceeded_at_floor ? ", even P1 exceeds budget" : "")
+                         << (disable_two_pass_for_budget ? ", disabling two-pass" : "")
+                         << "). Disable nvenc_frame_budget_guard to override";
+    }
+    else if (disable_two_pass_for_budget) {
+      auto f = stat_trackers::two_digits_after_decimal();
+      BOOST_LOG(warning) << "NvEnc: frame budget guard disabled two-pass at P" << budget_verdict.effective_preset
+                         << " (" << budget_verdict.width << "x" << budget_verdict.height << "@"
+                         << budget_verdict.fps << "fps"
+                         << ", budget " << f % budget_verdict.budget_ms << "ms"
+                         << ", P" << budget_verdict.effective_preset << " est " << f % budget_verdict.estimated_ms << "ms"
                          << "). Disable nvenc_frame_budget_guard to override";
     }
 
@@ -375,7 +390,9 @@ namespace nvenc {
     
     enc_config.rcParams.zeroReorderDelay = 1;
     enc_config.rcParams.lowDelayKeyFrameScale = 1;
-    const auto pass_mode = nvenc::resolve_two_pass(config.two_pass, video_format, budget_verdict.fps);
+    const auto pass_mode = disable_two_pass_for_budget
+                             ? nvenc_two_pass::disabled
+                             : nvenc::resolve_two_pass(config.two_pass, video_format, budget_verdict.fps);
     enc_config.rcParams.multiPass = pass_mode == nvenc_two_pass::quarter_resolution ? NV_ENC_TWO_PASS_QUARTER_RESOLUTION :
                                     pass_mode == nvenc_two_pass::full_resolution    ? NV_ENC_TWO_PASS_FULL_RESOLUTION :
                                                                                       NV_ENC_MULTI_PASS_DISABLED;
@@ -743,6 +760,7 @@ namespace nvenc {
         extra += " cbr";
       }
       if (enc_config.rcParams.multiPass != NV_ENC_MULTI_PASS_DISABLED) extra += " two-pass";
+      else if (disable_two_pass_for_budget) extra += " single-pass(frame-budget)";
       else if (config.two_pass == nvenc_two_pass::automatic) extra += " single-pass (auto)";
       if (config.vbv_percentage_increase > 0 && get_encoder_cap(NV_ENC_CAPS_SUPPORT_CUSTOM_VBV_BUF_SIZE)) {
         extra += " vbv+" + std::to_string(config.vbv_percentage_increase);
@@ -1041,23 +1059,22 @@ namespace nvenc {
     is_av1 = (saved_init_params.encodeGUID == NV_ENC_CODEC_AV1_GUID);
 #endif
 
+    const bool is_vbr = (current_enc_config.rcParams.rateControlMode == NV_ENC_PARAMS_RC_VBR);
+    const auto rc_plan = nvenc::plan_bitrate_reconfigure(
+      bitrate_kbps,
+      current_enc_config.rcParams.averageBitRate,
+      current_enc_config.rcParams.vbvBufferSize,
+      is_vbr);
+
     // 复制当前配置，准备修改
     NV_ENC_CONFIG enc_config = current_enc_config;
-    enc_config.rcParams.averageBitRate = bitrate_kbps * 1000;
-    enc_config.rcParams.maxBitRate = bitrate_kbps * 1000;
+    enc_config.rcParams.averageBitRate = rc_plan.average_bitrate_bps;
+    enc_config.rcParams.maxBitRate = rc_plan.max_bitrate_bps;
 
-    // HEVC需调整VBV缓冲区应对更大码率
-    if (is_hevc) {
-      uint32_t prev_bitrate = current_enc_config.rcParams.averageBitRate;
-      uint32_t old_vbv_size = current_enc_config.rcParams.vbvBufferSize;
-      uint32_t new_vbv_size = old_vbv_size;
-
-      new_vbv_size = static_cast<uint32_t>((static_cast<uint64_t>(bitrate_kbps) * 1000 * old_vbv_size) / prev_bitrate);
-
-      // 防止VBV缓冲区过小
-      if (new_vbv_size < 1000 * 100) new_vbv_size = 1000 * 100;  // 至少100K
-      enc_config.rcParams.vbvBufferSize = new_vbv_size;
-      BOOST_LOG(debug) << "NvEnc: VBV缓冲区调整为 " << new_vbv_size / 1000 << " Kbps";
+    // 同步缩放 VBV 缓冲区（AVC / HEVC / AV1 通用），避免高码率仍受限于旧帧缓冲窗口
+    if (rc_plan.update_vbv) {
+      enc_config.rcParams.vbvBufferSize = rc_plan.vbv_buffer_size_bits;
+      BOOST_LOG(debug) << "NvEnc: VBV缓冲区调整为 " << rc_plan.vbv_buffer_size_bits / 1000 << " Kbps";
     }
 
     // 构造重配置参数
@@ -1065,11 +1082,11 @@ namespace nvenc {
     reconfigure_params.reInitEncodeParams = saved_init_params;
     reconfigure_params.reInitEncodeParams.encodeConfig = &enc_config;
 
-    // HEVC码率提升时重置编码器状态
-    if (is_hevc && bitrate_kbps * 1000 > current_enc_config.rcParams.averageBitRate) {
-      BOOST_LOG(debug) << "NvEnc: HEVC码率提升，重置编码器状态";
+    // 码率提升时重置编码器状态并请求关键帧，确保新码率与 VBV 立即生效
+    if (rc_plan.reset_encoder) {
+      BOOST_LOG(debug) << "NvEnc: 码率提升，重置编码器状态";
       reconfigure_params.resetEncoder = 1;
-      reconfigure_params.forceIDR = 1;
+      reconfigure_params.forceIDR = rc_plan.force_idr ? 1 : 0;
     }
 
     if (nvenc_failed(nvenc->nvEncReconfigureEncoder(encoder, &reconfigure_params))) {
@@ -1078,10 +1095,10 @@ namespace nvenc {
     }
 
     // 更新当前配置
-    current_enc_config.rcParams.averageBitRate = bitrate_kbps * 1000;
-    current_enc_config.rcParams.maxBitRate = bitrate_kbps * 1000;
-    if (is_hevc) {
-      current_enc_config.rcParams.vbvBufferSize = enc_config.rcParams.vbvBufferSize;
+    current_enc_config.rcParams.averageBitRate = rc_plan.average_bitrate_bps;
+    current_enc_config.rcParams.maxBitRate = rc_plan.max_bitrate_bps;
+    if (rc_plan.update_vbv) {
+      current_enc_config.rcParams.vbvBufferSize = rc_plan.vbv_buffer_size_bits;
     }
 
     const char *codec_name = is_hevc ? "HEVC" : (is_av1 ? "AV1" : "AVC");

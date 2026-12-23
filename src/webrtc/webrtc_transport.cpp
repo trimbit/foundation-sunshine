@@ -1260,7 +1260,7 @@ namespace webrtc {
             }
           } else if (type == "set_fps_cap") {
             const int raw_fps = json_int_or(msg, "fps", 0);
-            const int req_fps = (raw_fps > 0) ? std::clamp(raw_fps, 1, 240) : 0;
+            const int req_fps = (raw_fps > 0) ? std::clamp(raw_fps, 1, 500) : 0;
             bool ok = false;
             if (auto ss = lock_stream_session()) {
               ok = stream::session::set_fps_cap(*ss, req_fps);
@@ -2762,7 +2762,7 @@ namespace webrtc {
 
     int width = std::clamp(req.width, 320, 7680) & ~1;
     int height = std::clamp(req.height, 240, 4320) & ~1;
-    const int fps = std::clamp(req.fps, 15, 240);
+    const int fps = std::clamp(req.fps, 15, 500);
     const int bitrate_kbps = std::clamp(req.bitrate_kbps, kMinBitrateKbps, 500000);
     const double scale = (req.scale >= 1.0 && req.scale <= 2.0) ? req.scale : 1.0;
     const int packetsize = (req.packetsize >= 512 && req.packetsize <= 1392) ? req.packetsize : kDefaultPacketsize;

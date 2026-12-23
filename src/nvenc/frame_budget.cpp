@@ -5,6 +5,7 @@
 #include "frame_budget.h"
 
 #include <algorithm>
+#include <algorithm>
 #include <mutex>
 
 namespace nvenc {
@@ -24,6 +25,8 @@ namespace nvenc {
      * budget belongs to capture, game render and network transmission.
      */
     constexpr double frame_budget_utilization = 0.65;
+    constexpr double frame_budget_max_ms = 6.5;
+    constexpr double two_pass_latency_multiplier = 1.25;
 
     /**
      * Throughput multiplier when the GPU exposes more than one NVENC engine
@@ -91,7 +94,7 @@ namespace nvenc {
       return estimate_t { engines, encode_ms_per_mpix[preset] * mpix / (engines > 1 ? multi_engine_speedup : 1.0) };
     };
 
-    verdict.budget_ms = 1000.0 / fps * frame_budget_utilization;
+    verdict.budget_ms = std::min(1000.0 / fps * frame_budget_utilization, frame_budget_max_ms);
     verdict.configured_preset = std::clamp(configured_preset, 1, 7);
     verdict.effective_preset = verdict.configured_preset;
     auto current = estimate(verdict.configured_preset);
@@ -107,6 +110,9 @@ namespace nvenc {
     // With the guard off, check P1 directly only if the requested preset is over budget.
     verdict.budget_exceeded_at_floor = current.ms > verdict.budget_ms &&
                                         (verdict.effective_preset == 1 || estimate(1).ms > verdict.budget_ms);
+    verdict.disable_two_pass = guard_enabled &&
+                               (verdict.budget_exceeded_at_floor ||
+                                verdict.estimated_ms * two_pass_latency_multiplier > verdict.budget_ms);
     return verdict;
   }
 

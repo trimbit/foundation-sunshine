@@ -748,13 +748,22 @@ namespace abr {
     auto since_last_fallback = std::chrono::duration_cast<std::chrono::seconds>(now - state.last_fallback_time).count();
     bool can_fallback = since_last_fallback >= session_state_t::FALLBACK_INTERVAL_SECONDS;
 
-    // Emergency: high packet loss — immediate, no rate limit
+    // Emergency: high packet loss — react immediately on first hit, then enforce a 1000ms
+    // cooldown so 200ms RTCP/RTX feedback bursts cannot compound multiple 0.70x drops before
+    // the encoder bitrate change propagates over the wire.
     if (feedback.packet_loss > 5.0) {
-      auto action = fallback_decision(state, feedback);
-      if (action.new_bitrate_kbps > 0) {
-        state.current_bitrate_kbps = action.new_bitrate_kbps;
-        state.last_fallback_time = now;
-        result_action = action;
+      const bool emergency_ready =
+        state.last_emergency_drop_time == std::chrono::steady_clock::time_point {} ||
+        std::chrono::duration_cast<std::chrono::milliseconds>(now - state.last_emergency_drop_time).count() >=
+          session_state_t::EMERGENCY_DROP_COOLDOWN_MS;
+      if (emergency_ready) {
+        auto action = fallback_decision(state, feedback);
+        if (action.new_bitrate_kbps > 0) {
+          state.current_bitrate_kbps = action.new_bitrate_kbps;
+          state.last_fallback_time = now;
+          state.last_emergency_drop_time = now;
+          result_action = action;
+        }
       }
       return result_action;
     }
