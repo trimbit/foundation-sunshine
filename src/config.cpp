@@ -35,6 +35,7 @@
 #include "streaming/bitrate.h"
 #include "telemetry/telemetry.h"
 #include "utility.h"
+#include "lumen_ext/config_ext.h"
 
 #include "display_device/parsed_config.h"
 #include "doctor/doctor.h"
@@ -1319,6 +1320,7 @@ namespace config {
 
   void
   apply_config(std::unordered_map<std::string, std::string> &&vars) {
+    lumen_ext::log_and_apply_stream_config(vars, modified_config_settings);
     // The installer handles old remote connection settings.
     std::erase_if(vars, [](const auto &entry) { return entry.first.starts_with("remote_connect_"); });
     for (auto &[name, val] : vars) {
@@ -2291,7 +2293,7 @@ namespace config {
       // 收集传入的配置（跳过只读字段和受保护字段）
       for (const auto &[key, value] : fullConfig) {
         // 跳过只读字段
-        if (readonlyFields.count(key) || key.starts_with("remote_connect_")) {
+        if (readonlyFields.count(key) || key.starts_with("remote_connect_") || lumen_ext::is_readonly_config_key(key)) {
           continue;
         }
         // 跳过受保护字段（稍后用本地值覆盖）
@@ -2318,6 +2320,8 @@ namespace config {
           resultMap.insert(*clients);
         }
       }
+
+      lumen_ext::preserve_masked_secrets(fullConfig, originalMap, resultMap);
 
       // 添加受保护字段（使用本地配置文件中的原有值）
       for (const auto &field : protectedFields) {

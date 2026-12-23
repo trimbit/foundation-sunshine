@@ -1999,3 +1999,5 @@ target_compile_options(crash_unit_tests PRIVATE $<$<COMPILE_LANGUAGE:CXX>:${SUNS
 set_target_properties(crash_unit_tests PROPERTIES CXX_STANDARD 23)
 add_test(NAME crash_unit_tests COMMAND crash_unit_tests)
 set_tests_properties(crash_unit_tests PROPERTIES TIMEOUT 120)
+
+include("${CMAKE_MODULE_PATH}/lumen_ext/tests.cmake")

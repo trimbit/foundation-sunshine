@@ -43,6 +43,7 @@ extern "C" {
 #include "globals.h"
 #include "hdr/dynamic_hdr_selection.h"
 #include "input.h"
+#include "webrtc/webrtc_host.h"
 #include "logging.h"
 #include "network.h"
 #include "nvhttp.h"
@@ -1157,12 +1158,12 @@ namespace rtsp_stream {
 
   bool
   session_starting_or_active() {
-    return session_starting() || server.session_count() != 0;
+    return session_starting() || server.session_count() != 0 || stream::session::has_active_video_sessions();
   }
 
   bool
   session_starting() {
-    return launch_preparations.load() != 0 || server.pending_session_count() != 0;
+    return launch_preparations.load() != 0 || server.pending_session_count() != 0 || webrtc::has_pending_host_sessions();
   }
 
   bool

@@ -8,6 +8,7 @@
 #include "confighttp/local_auth_token.h"
 #include "confighttp/routes.h"
 #include "confighttp/types.h"
+#include "lumen_ext/confighttp_ext.h"
 #include "globals.h"
 #include "image_enhancement/api.h"
 #include "file_handler.h"
@@ -57,7 +58,7 @@ namespace confighttp {
     // Enforce the limit while Beast is parsing and buffering the request, before
     // individual handlers parse it. This still leaves headroom for the 10 MiB
     // base64 cover-upload endpoint.
-    server.config.max_request_streambuf_size = 16 * 1024 * 1024;
+    server.config.max_request_streambuf_size = 64 * 1024 * 1024;
 
     // A concrete bind address intentionally limits remote Sunshine traffic to
     // one interface. Keep an IPv4 loopback-only Web UI listener so the local
@@ -180,6 +181,7 @@ namespace confighttp {
     local_auth_token::stop_monitor();
     ai::http::shutdown_streams();
     image_enhancement::api::shutdown();
+    lumen_ext::shutdown_confighttp();
     ::sparxie::stop_art_refresh();
     server.stop();
     if (loopback_server) {

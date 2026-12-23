@@ -305,6 +305,9 @@ namespace net {
 
   void
   free_host(ENetHost *host) {
+    if (!host) {
+      return;
+    }
     std::for_each(host->peers, host->peers + host->peerCount, [](ENetPeer &peer_ref) {
       ENetPeer *peer = &peer_ref;
 

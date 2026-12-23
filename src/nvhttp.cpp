@@ -44,6 +44,7 @@
 #include "ai/proxy.h"
 #include "build_info.h"
 #include "client_fingerprint.h"
+#include "webrtc/webrtc_host.h"
 #include "client_interface.h"
 #include "config.h"
 #include "confighttp.h"
@@ -1007,7 +1008,7 @@ namespace nvhttp {
     const auto physical_screen_mode = read_physical_screen_mode(args, tree, "root.resume");
     if (!physical_screen_mode) return;
     const bool no_active_sessions = !rtsp_stream::session_starting_or_active();
-    const bool session_starting = !no_active_sessions && rtsp_stream::session_count() == 0;
+    const bool session_starting = !no_active_sessions && rtsp_stream::session_count() == 0 && !stream::session::has_active_video_sessions();
     if (session_starting) {
       BOOST_LOG(info) << "Resume while another session is starting: keeping its display and encoder setup"sv;
     }
