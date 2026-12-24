@@ -28,6 +28,11 @@ on:
         type: boolean
         required: false
         default: false
+      unpinned_toolchain:
+        description: 'Use newest MSYS2 packages instead of scripts/ci/msys2-pins.txt'
+        type: boolean
+        required: false
+        default: false
       publish_release:
         description: 'Publish GitHub Release on this fork'
         type: boolean
@@ -228,10 +233,27 @@ jobs:
         shell: bash
         run: scripts/ci/init-submodules.sh windows
 
+      - name: Check MSYS2 pin compatibility
+        id: toolchain_mode
+        shell: bash
+        env:
+          FORCE_UNPINNED: ${{ inputs.unpinned_toolchain == true && 'true' || 'false' }}
+        run: |
+          set -euo pipefail
+          UNPINNED="$FORCE_UNPINNED"
+          # Upstream tags prior to 2026-12-24 pinned gcc/gcc-libs 16.2.0-7 without split runtime
+          # packages (libgcc/libstdc++/cc-libs), which breaks once MSYS2 updates gcc to 16.2.0-8+.
+          if [[ "$UNPINNED" != "true" ]] && [[ -f scripts/ci/msys2-pins.txt ]] && ! grep -q '^mingw-w64-ucrt-x86_64-libgcc ' scripts/ci/msys2-pins.txt; then
+            echo "Detected legacy MSYS2 GCC pin list without split runtime packages; switching to unpinned toolchain."
+            UNPINNED="true"
+          fi
+          echo "unpinned=${UNPINNED}" >> "$GITHUB_OUTPUT"
+
       - name: Setup MSYS2 Windows toolchain
         uses: ./.github/actions/windows-toolchain
         with:
           toolchain: ${{ env.TOOLCHAIN }}
+          unpinned: ${{ steps.toolchain_mode.outputs.unpinned == 'true' }}
 
       - name: Setup Node.js
         uses: actions/setup-node@v7
