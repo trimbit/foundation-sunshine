@@ -643,7 +643,8 @@ TEST(WebRtcTransportTest, FrameAwarePacerSmallFramesUnpacedAndPreemptedWhenNextW
 
   const auto zero_bitrate = webrtc::plan_webrtc_frame_pacing(40, 48 * 1024, 0, 60, false);
   EXPECT_TRUE(zero_bitrate.paced);
-  EXPECT_LE(zero_bitrate.target_spread, webrtc::kWebRtcPacerMaxFrameSpread);
+  EXPECT_EQ(zero_bitrate.rate_bps, 1'000'000ULL * webrtc::kWebRtcPacerLossyBurstMultiplier);
+  EXPECT_EQ(zero_bitrate.target_spread, webrtc::webrtc_wire_budget_duration(48 * 1024, zero_bitrate.rate_bps));
 }
 
 TEST(WebRtcTransportTest, FrameAwarePacerScalesProportionallyAcrossWanAndHighBitrateLan) {
@@ -878,7 +879,8 @@ TEST(WebRtcTransportTest, RtxBurstHasIndependentWireAndAgeBudgetsAndRetiresOnIdr
     q.enqueue(static_cast<std::uint16_t>(i), rate, t);
   }
   EXPECT_GT(q.queued.load(), 0u);
-  EXPECT_LT(q.queued.load(), 160u);
+  EXPECT_LT(q.queued.load(), 200u);
+  EXPECT_LE(webrtc::webrtc_wire_budget_duration(q.queued.load() * (data.size() + 2), rate), webrtc::kWebRtcRtxQueueBudget);
   EXPECT_EQ(q.queued.load() + q.dropped.load(), 900u);
   EXPECT_LE(webrtc::webrtc_wire_budget_duration(q.chunk_budget(rate) + data.size(), rate), 3ms);
   std::uint16_t seq = 0;
