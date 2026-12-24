@@ -2,6 +2,7 @@
   <div ref="playRootRef" class="play-root" :style="playThemeVars">
     <!-- Pre-connect configuration view -->
     <template v-if="!isStreaming">
+      <slot name="navbar" />
       <PlayConnectForm
         :form="form"
         :server-config="serverConfig"
